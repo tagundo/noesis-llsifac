@@ -152,6 +152,101 @@ def test_end_to_end_bscam_parse_and_convert():
         print("[ok] end-to-end: synthetic .bscam -> parse -> dense track JSON")
 
 
+def test_camera_cuts_keep_independent_channels_through_fbx():
+    import struct
+    from sifac_bmarc import parse_bscam
+    from sifac_fbx import write_camera_fbx
+
+    header = bytearray(_build_bscam_bytes()[:116])
+    struct.pack_into("<f4i", header, 20, 4., 3, 3, 0, 3)
+    struct.pack_into("<4Q", header, 84, 116, 176, 248, 248)
+    root_half = math.sqrt(.5)
+    translation = b"".join(struct.pack("<II3f", i, hold, x, 3., 4.)
+                           for i, hold, x in ((0, 2, 2.), (2, 0, 22.), (4, 0, 42.)))
+    rotation = b"".join(struct.pack("<II4f", i, hold, 0., 0., z, w)
+                        for i, hold, z, w in ((0, 2, 0., 1.), (2, 0, root_half, root_half), (4, 0, 1., 0.)))
+    fov = b"".join(struct.pack("<IIf", i, hold, value)
+                   for i, hold, value in ((0, 0, 40.), (2, 2, 60.), (4, 0, 80.)))
+    data = header + translation + rotation + fov
+
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "cuts.bscam"
+        path.write_bytes(data)
+        out = Path(d) / "cuts.json"
+        cam.convert_file(bscam_path=path, out_json=out, verbose=False)
+        direct_frames = json.loads(out.read_text())["frames"]
+        assert [row["pos"][0] for row in direct_frames] == [2., 2., 22., 32., 42.]
+        assert [row["fov"] for row in direct_frames] == [40., 50., 60., 60., 80.]
+        assert direct_frames[1]["rot"] == [0., 0., 0., 1.]
+
+        for up in ("y", "z"):
+            camera = parse_bscam(data, "cuts").camera
+            assert (camera.translation_holds, camera.rotation_holds, camera.fov_holds) == ({0}, {0}, {2})
+            path = Path(d) / f"{up}.fbx"
+            write_camera_fbx(path, camera, up_axis=up)
+            cam.convert_file(bscam_path=path, out_json=out, fps=120, verbose=False)
+            frames = json.loads(out.read_text())["frames"]
+            assert len(frames) == 9
+            for source_index, row in enumerate(direct_frames):
+                assert frames[2 * source_index] == row
+            assert frames[3]["pos"] == [2., 3., 4.] and frames[3]["fov"] == 55.
+            assert frames[3]["rot"] == [0., 0., 0., 1.]
+            assert frames[7]["pos"] == [37., 3., 4.] and frames[7]["fov"] == 60.
+            expected_angle = math.pi / 2 + 2 * math.atan2(.75 * root_half, .25 + .75 * root_half)
+            assert _approx(frames[7]["rot"][2], math.sin(expected_angle / 2), 1e-6)
+            assert _approx(frames[7]["rot"][3], math.cos(expected_angle / 2), 1e-6)
+            assert frames[-1]["t"] == round(4 / 60, 6)
+    print("[ok] BSCM cuts hold each channel independently through Y/Z FBX resampling")
+
+
+def test_fbx_camera_rejects_unsupported_constant_mode():
+    from sifac_fbx_encode import ParsedNode
+
+    fields = {"KeyTime": [0, 5, 10], "KeyValueFloat": [0., 5., 10.],
+              "KeyAttrFlags": [0x6002, 0x6104], "KeyAttrRefCount": [2, 1]}
+    curve = ParsedNode("AnimationCurve", [], [ParsedNode(name, [values], []) for name, values in fields.items()])
+    parsed = cam._fbx_curve(curve)
+    assert [cam._fbx_sample(parsed, time, None) for time in (4, 5, 9, 10)] == [0., 5., 5., 10.]
+    for flags in (0x6102, 0x6108):
+        fields["KeyAttrFlags"][0] = flags
+        try:
+            cam._fbx_curve(curve)
+        except ValueError as exc:
+            assert "previous-value constant keys" in str(exc)
+        else:
+            raise AssertionError(f"Unsupported FBX camera flags accepted: {flags:#x}")
+    print("[ok] FBX camera reads constant runs and rejects hold-next or cubic keys")
+
+
+def test_fbx_camera_requires_matching_rotation_lane_cuts():
+    from unittest.mock import patch
+    from sifac_fbx import write_camera_fbx
+    from sifac_fbx_encode import parse_fbx
+
+    source = CameraAnim(name="rotation", end_frame=2, fps=60., rotation_holds={0})
+    source.rotation = [(i, Quat(0., 0., math.sin(i / 4), math.cos(i / 4))) for i in range(3)]
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "mismatched.fbx"
+        write_camera_fbx(path, source)
+        roots = parse_fbx(path.read_bytes())
+        objects = next(node for node in roots if node.name == "Objects")
+        lane = next(node for node in objects.find_all("AnimationCurve")
+                    if node.find("KeyAttrFlags").props[0][0] == 0x6002)
+        for field, index, delta in (("KeyAttrFlags", 0, 0x102), ("KeyTime", 1, 1)):
+            values = lane.find(field).props[0]
+            original = values[index]
+            values[index] += delta
+            with patch("sifac_fbx_encode.parse_fbx", return_value=roots):
+                try:
+                    cam._fbx_camera_track(path)
+                except ValueError as exc:
+                    assert "synchronized XYZ keys and interpolation" in str(exc)
+                else:
+                    raise AssertionError(f"Mismatched FBX rotation {field} accepted")
+            values[index] = original
+    print("[ok] FBX camera rejects inconsistent rotation times and hold masks")
+
+
 def test_fbx_camera_uses_take_duration_and_fov():
     from sifac_fbx import write_camera_fbx
 
@@ -316,6 +411,9 @@ ALL_TESTS = [
     test_json_roundtrip_and_schema,
     test_fps_resample_changes_timing_not_count,
     test_end_to_end_bscam_parse_and_convert,
+    test_camera_cuts_keep_independent_channels_through_fbx,
+    test_fbx_camera_rejects_unsupported_constant_mode,
+    test_fbx_camera_requires_matching_rotation_lane_cuts,
     test_fbx_camera_uses_take_duration_and_fov,
     test_fbx_camera_fractional_rate_preserves_endpoint,
     test_fbx_camera_endpoint_replaces_equal_timestamp,

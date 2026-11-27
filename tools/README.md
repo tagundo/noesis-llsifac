@@ -165,6 +165,8 @@ python3 sifac_extract.py IN OUT --dry-run
 `btl_parse.py`는 추출한 `scene_chara` 또는 `scene_stage` BTLB 파일의 트랙,
 이벤트 시작 프레임·길이와 원본 페이로드를 보여줍니다. `--json`을 붙이면
 트랙의 시작·종료 참조를 포함한 전체 결과를 표준 출력으로 받습니다.
+캐릭터 type 10의 `weight_percent`는 원본 +4 바이트를 표시하는 기존 필드명입니다.
+이 바이트의 동작은 원본 페이로드와 함께 해석해야 합니다.
 
 ```bash
 python3 btl_parse.py ./scene_chara_0540_00.btlb --limit 10
@@ -260,6 +262,11 @@ python3 sifac_convert.py IN OUT --check
 구간을 유지합니다. `--fps`를 카메라 FBX에 지정하면 같은 재생 시간에 맞춰 샘플링하고,
 키 사이 회전은 Y-up으로 변환한 쿼터니언을 보간합니다. `.bscam`에 `--fps`를
 지정하면 원본 프레임 수를 유지한 채 프레임 간 시간을 바꿉니다.
+
+`.bscam`을 FBX로 내보낼 때 위치·회전·FOV의 컷 표시를 채널별로 옮깁니다.
+컷 표시 없이 만들어진 이전 FBX의 컷을 복원하려면 원본 `.bscam`에서 다시 내보냅니다.
+툴킷의 FBX → JSON 변환에서 컷이 적용됩니다. Blender 4.3의 기본 FBX 임포터는
+애니메이션 키를 선형 보간으로 가져옵니다.
 
 ```bash
 python3 sifac_camera.py --in ./camera_0540.bscam --out ./camera.json

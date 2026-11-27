@@ -878,21 +878,27 @@ def _read_bscm(bs: BinaryReader, name: str) -> CameraAnim:
         return cam
     bs.seek(tran_off, SEEK_ABS)
     for _ in range(tran_count):
-        if bs.remaining() < 20:           # idx + pad + 3 floats
+        if bs.remaining() < 20:           # index, interpolation, 3 floats
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.translation_holds.add(idx)
         cam.translation.append((idx, Vec3(bs.readFloat(), bs.readFloat(), bs.readFloat())))
     bs.seek(rot_off, SEEK_ABS)
     for _ in range(rot_count):
-        if bs.remaining() < 24:           # idx + pad + 4 floats
+        if bs.remaining() < 24:           # index, interpolation, quaternion
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.rotation_holds.add(idx)
         q = Quat(bs.readFloat(), bs.readFloat(), bs.readFloat(), bs.readFloat())
         cam.rotation.append((idx, q))
     bs.seek(fov_off, SEEK_ABS)
     for _ in range(fov_count):
-        if bs.remaining() < 12:           # index, padding, scalar FOV
+        if bs.remaining() < 12:           # index, interpolation, scalar FOV
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.fov_holds.add(idx)
         cam.fov.append((idx, bs.readFloat()))
     return cam

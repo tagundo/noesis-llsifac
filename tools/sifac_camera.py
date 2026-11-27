@@ -60,10 +60,10 @@ def _lerp(a, b, t):
     return a + (b - a) * t
 
 
-def _sample_scalar(keys, frame, base):
+def _sample_scalar(keys, frame, base, holds=()):
     """Linear-interpolate a sparse [(idx, value)] list at integer ``frame``.
 
-    Holds the end values past the first/last key; returns ``base`` if empty.
+    Holds outgoing values before marked cuts and returns ``base`` if empty.
     """
     if not keys:
         return base
@@ -75,12 +75,12 @@ def _sample_scalar(keys, frame, base):
         f0, v0 = keys[i]
         f1, v1 = keys[i + 1]
         if f0 <= frame <= f1:
-            t = 0.0 if f1 == f0 else (frame - f0) / (f1 - f0)
+            t = 0.0 if f1 == f0 or (frame < f1 and f0 in holds) else (frame - f0) / (f1 - f0)
             return _lerp(v0, v1, t)
     return keys[-1][1]
 
 
-def _sample_vec3(keys, frame, base):
+def _sample_vec3(keys, frame, base, holds=()):
     if not keys:
         return [base[0], base[1], base[2]]
     if frame <= keys[0][0]:
@@ -91,7 +91,7 @@ def _sample_vec3(keys, frame, base):
         f0, v0 = keys[i]
         f1, v1 = keys[i + 1]
         if f0 <= frame <= f1:
-            t = 0.0 if f1 == f0 else (frame - f0) / (f1 - f0)
+            t = 0.0 if f1 == f0 or (frame < f1 and f0 in holds) else (frame - f0) / (f1 - f0)
             return [_lerp(v0[c], v1[c], t) for c in range(3)]
     return list(keys[-1][1])
 
@@ -111,7 +111,7 @@ def _nlerp_quat(a, b, t):
     return _norm_quat(q)
 
 
-def _sample_quat(keys, frame, base):
+def _sample_quat(keys, frame, base, holds=()):
     if not keys:
         return list(_norm_quat(base))
     if frame <= keys[0][0]:
@@ -122,7 +122,7 @@ def _sample_quat(keys, frame, base):
         f0, v0 = keys[i]
         f1, v1 = keys[i + 1]
         if f0 <= frame <= f1:
-            t = 0.0 if f1 == f0 else (frame - f0) / (f1 - f0)
+            t = 0.0 if f1 == f0 or (frame < f1 and f0 in holds) else (frame - f0) / (f1 - f0)
             return list(_nlerp_quat(v0, v1, t))
     return list(_norm_quat(keys[-1][1]))
 
@@ -156,15 +156,18 @@ def camera_to_track(cam, fps=None, scale=1.0):
     base_pos = _as_tuple3(cam.base_pos)
     base_rot = _as_tuple4(cam.base_rot)
     base_fov = float(cam.base_fov)
+    tran_holds = getattr(cam, "translation_holds", ())
+    rot_holds = getattr(cam, "rotation_holds", ())
+    fov_holds = getattr(cam, "fov_holds", ())
 
     frames = []
     for f in range(end + 1):
-        p = _sample_vec3(tran, f, base_pos)
+        p = _sample_vec3(tran, f, base_pos, tran_holds)
         frames.append({
             "t": round(f / out_fps, 6),
             "pos": [round(p[0] * scale, 6), round(p[1] * scale, 6), round(p[2] * scale, 6)],
-            "rot": [round(c, 6) for c in _sample_quat(rot, f, base_rot)],
-            "fov": round(_sample_scalar(fov, f, base_fov), 4),
+            "rot": [round(c, 6) for c in _sample_quat(rot, f, base_rot, rot_holds)],
+            "fov": round(_sample_scalar(fov, f, base_fov, fov_holds), 4),
         })
     return {
         "format": "sifac-camera/1",
@@ -195,21 +198,27 @@ def _fbx_curve(curve):
             or not all(isinstance(i, int) for i in times + flags + counts)
             or any(a >= b for a, b in zip(times, times[1:]))
             or any(not math.isfinite(v) for v in values)
-            or any(flag & 0xE != 4 for flag in flags)
+            or any((flag & 0xE) not in (2, 4) or ((flag & 0xE) == 2 and (flag & 0x100)) for flag in flags)
             or any(count <= 0 for count in counts) or sum(counts) != len(times)):
-        raise ValueError("FBX camera needs finite ordered linear keys")
-    return times, values
+        raise ValueError("FBX camera needs finite ordered linear or previous-value constant keys")
+    holds = set()
+    start = 0
+    for flag, count in zip(flags, counts):
+        if (flag & 0xE) == 2:
+            holds.update(times[start:start + count])
+        start += count
+    return times, values, holds
 
 
 def _fbx_sample(curve, time, default, interpolate=_lerp):
     if curve is None:
         return default
-    times, values = curve
+    times, values, holds = curve
     i = bisect_right(times, time)
     if i == 0:
         return values[0]
-    if i == len(times):
-        return values[-1]
+    if i == len(times) or times[i - 1] in holds:
+        return values[i - 1]
     return interpolate(values[i - 1], values[i], (time - times[i - 1]) / (times[i] - times[i - 1]))
 
 
@@ -312,7 +321,7 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
     take = _fbx_properties(stack)
     start, stop = take.get("LocalStart", [None])[0], take.get("LocalStop", [None])[0]
     if (not isinstance(start, int) or not isinstance(stop, int) or stop < start
-            or any(times[0] < start or times[-1] > stop for times, _ in channels.values())):
+            or any(times[0] < start or times[-1] > stop for times, _, _ in channels.values())):
         raise ValueError("Invalid FBX camera take range")
     duration_ticks = stop - start
     raw_frames = duration_ticks * out_fps / KTIME_SECOND
@@ -346,11 +355,12 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
     rotation = None
     if any(lane is not None for lane in rotation_lanes):
         x, y, z = rotation_lanes
-        if x is None or y is None or z is None or x[0] != y[0] or x[0] != z[0]:
-            raise ValueError("FBX camera rotation needs synchronized XYZ keys")
+        if (x is None or y is None or z is None or x[0] != y[0] or x[0] != z[0]
+                or x[2] != y[2] or x[2] != z[2]):
+            raise ValueError("FBX camera rotation needs synchronized XYZ keys and interpolation")
         # The toolkit stores BSCM quaternion keys as Euler triples. Rebuild
         # each quaternion before resampling to avoid flips at Euler singularities.
-        rotation = x[0], [quaternion(angles) for angles in zip(x[1], y[1], z[1])]
+        rotation = x[0], [quaternion(angles) for angles in zip(x[1], y[1], z[1])], x[2]
 
     frames = []
     previous_rot = None
