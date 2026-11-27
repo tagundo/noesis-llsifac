@@ -207,6 +207,25 @@ def test_fbx_camera_fractional_rate_preserves_endpoint():
     print("[ok] fractional FBX sample rate preserves the authored endpoint")
 
 
+def test_fbx_camera_endpoint_replaces_equal_timestamp():
+    from sifac_fbx import write_camera_fbx
+
+    with tempfile.TemporaryDirectory() as d:
+        source = CameraAnim(name="camera", end_frame=120, fps=30.)
+        source.translation = [(0, Vec3(0, 0, 0)), (120, Vec3(12000, 0, 0))]
+        source.fov = [(0, 40.), (120, 52.)]
+        path = Path(d) / "camera.fbx"
+        write_camera_fbx(path, source)
+        for fps, count in ((30.0, 121), (30.0000001, 121), (30.0001, 122)):
+            track = cam._fbx_camera_track(path, fps=fps)
+            assert track["frame_count"] == count
+            frames = track["frames"]
+            assert all(left["t"] < right["t"] for left, right in zip(frames, frames[1:]))
+            assert frames[-1]["t"] == 4.0
+            assert frames[-1]["pos"] == [12000., 0., 0.] and frames[-1]["fov"] == 52.
+    print("[ok] camera endpoint wins when a grid sample has the same JSON timestamp")
+
+
 def test_fbx_camera_rotation_stays_continuous_across_euler_singularity():
     from sifac_fbx import write_camera_fbx
 
@@ -299,6 +318,7 @@ ALL_TESTS = [
     test_end_to_end_bscam_parse_and_convert,
     test_fbx_camera_uses_take_duration_and_fov,
     test_fbx_camera_fractional_rate_preserves_endpoint,
+    test_fbx_camera_endpoint_replaces_equal_timestamp,
     test_fbx_camera_rotation_stays_continuous_across_euler_singularity,
     test_fbx_camera_static_and_bounded_parser,
     test_output_cannot_alias_camera_input,

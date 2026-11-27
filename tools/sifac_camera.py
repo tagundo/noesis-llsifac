@@ -314,11 +314,16 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
     if (not isinstance(start, int) or not isinstance(stop, int) or stop < start
             or any(times[0] < start or times[-1] > stop for times, _ in channels.values())):
         raise ValueError("Invalid FBX camera take range")
-    raw_frames = (stop - start) * out_fps / KTIME_SECOND
+    duration_ticks = stop - start
+    raw_frames = duration_ticks * out_fps / KTIME_SECOND
     nearest = round(raw_frames)
     last_frame = nearest if abs(raw_frames - nearest) < 1e-7 else math.ceil(raw_frames)
-    if stop > start:
+    if duration_ticks:
         last_frame = max(1, last_frame)
+        preceding_ticks = round((last_frame - 1) * KTIME_SECOND / out_fps)
+        if round(preceding_ticks / KTIME_SECOND, 6) >= round(duration_ticks / KTIME_SECOND, 6):
+            # Keep the authored endpoint when both samples have the same JSON time.
+            last_frame -= 1
     if last_frame >= _FBX_FRAME_LIMIT:
         raise ValueError("FBX camera track exceeds the sample limit")
     fov_channel = ("FieldOfView", "X")
@@ -350,7 +355,7 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
     frames = []
     previous_rot = None
     for f in range(last_frame + 1):
-        elapsed = stop - start if f == last_frame else round(f * KTIME_SECOND / out_fps)
+        elapsed = duration_ticks if f == last_frame else round(f * KTIME_SECOND / out_fps)
         time = start + elapsed
         pos = [sample("Lcl Translation", axis, time) for axis in "XYZ"]
         if z_up:
