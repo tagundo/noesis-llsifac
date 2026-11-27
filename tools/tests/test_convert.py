@@ -905,23 +905,47 @@ def test_anim_target_model():
         check(worst < 0.5, "target-model bake faithful across bone-roll difference")
 
 
+def test_anim_trim_frames():
+    """Trim on the source frame grid before sampling."""
+    print("anim trim frames:")
+    import sifac_anim_retarget as ar
+
+    expected = {"front": (39, 69), "both": (23, 53), "back": (8, 38)}
+    for mode, window in expected.items():
+        check(ar._trim_frame_range(8, 69, 30, 1.0, mode) == window,
+              f"{mode} keeps expected endpoints with an odd overflow")
+        check(ar._trim_frame_range(8, 69, 30, 3.0, mode) == (8, 69),
+              f"{mode} leaves a shorter clip alone")
+    check(ar._trim_frame_range(8, 69, 30000 / 1001, 0.5, "back") == (8, 23),
+          "trim rounds seconds on the fractional source frame grid")
+    check(ar._trim_frame_range(8, 69, 30, 0, "both") == (8, 69),
+          "zero song length disables trim")
+    for args in ((69, 8, 30, 1, "front"), (8, 69, 0, 1, "front"),
+                 (8, 69, 30, float("nan"), "front"), (8, 69, 30, 1, "unknown")):
+        try:
+            ar._trim_frame_range(*args)
+        except ValueError:
+            check(True, f"rejects invalid trim inputs {args}")
+        else:
+            check(False, f"accepted invalid trim inputs {args}")
+
+
 def test_anim_song_trim():
-    """--song-length trims the FRONT so the kept tail matches the song length.
-    Skipped where Blender's bpy module is unavailable."""
+    """Compare sampled trim poses and root motion against a full FBX retarget."""
     print("anim song-length trim:")
     try:
         import bpy  # noqa: F401
         import math
-        import re
         from mathutils import Quaternion, Vector
         import sifac_anim_retarget as ar
+        from sifac_anim_to_bundle import parse_anim
     except Exception as e:
         print("  skip (bpy unavailable): %s" % e)
         return
 
-    tbl, _rel, _core, _m = ar.load_skeleton()
+    tbl, rel, _core, _m = ar.load_skeleton()
     with tempfile.TemporaryDirectory() as td:
-        # source clip: frames 0..60 at 30 fps == 2.0 s
+        # Source frame span 61 gives an odd trim overflow for one second at 30 fps.
         bpy.ops.wm.read_factory_settings(use_empty=True)
         src, _order = ar.build_sifas_armature(tbl)
         sc = bpy.context.scene
@@ -930,13 +954,16 @@ def test_anim_song_trim():
         drive = [b for b in ["Spine", "LeftArm", "RightUpLeg", "Head"] if b in tbl]
         for pb in src.pose.bones:
             pb.rotation_mode = 'QUATERNION'
-        for f in (0, 30, 60):
+        for f in (0, 30, 61):
             sc.frame_set(f)
             for bi, b in enumerate(drive):
                 q = Quaternion(Vector((0.3, 0.6, 0.2)).normalized(),
                                math.radians(5 + 0.4 * f + 9 * bi))
                 src.pose.bones[b].rotation_quaternion = q
                 src.pose.bones[b].keyframe_insert("rotation_quaternion", frame=f)
+            hips = src.pose.bones["Hips"]
+            hips.location = (f / 75, f * f / 7200, 0)
+            hips.keyframe_insert("location", frame=f)
         for o in bpy.data.objects:
             o.select_set(o is src)
         bpy.context.view_layer.objects.active = src
@@ -945,32 +972,40 @@ def test_anim_song_trim():
                                  object_types={'ARMATURE'}, add_leaf_bones=False,
                                  bake_anim=True)
 
-        def stop_first(path):
-            t = Path(path).read_text()
-            stop = float(re.search(r'm_StopTime:\s*([-\d.eE+]+)', t).group(1))
-            times = [float(x) for x in
-                     re.findall(r'^\s*time:\s*([-\d.eE+]+)', t, re.M)]
-            return stop, min(times)
+        def retarget(name, **kw):
+            out = Path(td) / (name + ".anim")
+            ar.retarget_file(sfbx, out, "", clip_name="x", verbose=False, **kw)
+            return parse_anim(out)
 
-        full = str(Path(td) / "full.anim")
-        ar.retarget_file(sfbx, full, "", clip_name="x", formats=("anim",),
-                         verbose=False)
-        s_full, _ = stop_first(full)
-        check(approx(s_full, 2.0, 0.05), "untrimmed clip keeps full 2.0 s")
+        full = retarget("full")
+        check(approx(full["stop"], 61 / 30, 1e-7) and full["sample_rate"] == 60,
+              "untrimmed source duration and Unity sample-rate metadata")
+        check(retarget("keepall", song_length=99.0) == full,
+              "a longer song leaves all curves intact")
+        check(retarget("default", song_length=1.0) ==
+              retarget("front", song_length=1.0, trim_mode="front"),
+              "default mode is front")
 
-        trim = str(Path(td) / "trim.anim")
-        ar.retarget_file(sfbx, trim, "", clip_name="x", formats=("anim",),
-                         song_length=1.0, verbose=False)
-        s_trim, first = stop_first(trim)
-        check(approx(s_trim, 1.0, 0.05), "song-length 1.0 trims output to 1.0 s")
-        check(approx(first, 0.0, 1e-6), "kept tail rebases to time 0")
-
-        # a song longer than the clip leaves it untouched
-        keep_all = str(Path(td) / "keepall.anim")
-        ar.retarget_file(sfbx, keep_all, "", clip_name="x", formats=("anim",),
-                         song_length=99.0, verbose=False)
-        s_keep, _ = stop_first(keep_all)
-        check(approx(s_keep, 2.0, 0.05), "song longer than clip -> no trim")
+        spine, hips = rel["Spine"], rel["Hips_Position"]
+        full_rot, full_root = full["rot"][spine], full["pos"][hips]
+        for mode, first in (("front", 31), ("both", 15), ("back", 0)):
+            clip = retarget(mode, song_length=1.0, trim_mode=mode, step=7)
+            keys = clip["rot"][spine]
+            offsets = [0, 7, 14, 21, 28, 30]
+            check(clip["stop"] == 1 and len(keys) == len(offsets) and
+                  all(approx(t, offset / 30, 1e-8) for (t, _), offset in zip(keys, offsets)),
+                  f"{mode} starts at zero and retains the off-step last frame")
+            check(all(approx(abs(sum(a * b for a, b in zip(q, full_rot[first + offset][1]))),
+                             1, 1e-6) for (_, q), offset in zip(keys, offsets)),
+                  f"{mode} rotations match the selected source frames")
+            origin = full_root[0][1]
+            baseline = full_root[first][1]
+            check(all(approx(v, start - base + orig, 1e-6)
+                      for (_, row), offset in zip(clip["pos"][hips], offsets)
+                      for v, start, base, orig in zip(row, full_root[first + offset][1], baseline, origin)),
+                  f"{mode} root motion rebases from the first retained source frame")
+        check(not retarget("no-root", song_length=1.0, trim_mode="both", root_motion=False)["pos"],
+              "trim preserves the no-root-motion option")
 
 
 def main():
@@ -993,6 +1028,7 @@ def main():
     test_bundle_install()
     test_anim_merge()
     test_anim_target_model()
+    test_anim_trim_frames()
     test_anim_song_trim()
     print()
     if _FAILS:

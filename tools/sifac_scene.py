@@ -74,6 +74,9 @@ class SubMesh:
     bind_transform: Mat4 = field(default_factory=Mat4)
     skin: List[List[Tuple[int, float]]] = field(default_factory=list)
     morphs: List[MorphTarget] = field(default_factory=list)
+    # Optional source directions in the same bind-space frame as normals.
+    tangents: List[Vec3] = field(default_factory=list)
+    binormals: List[Vec3] = field(default_factory=list)
 
 
 @dataclass

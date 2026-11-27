@@ -160,6 +160,17 @@ python3 sifac_extract.py IN OUT --dry-run
 > input → output1 → output2 처럼 **여러 번 추출**할 때 같은 이름의 폴더가
 > 계속 겹쳐 깊어지던 문제가 이 기능으로 해결됩니다.
 
+## 추출한 라이브 타임라인 확인
+
+`btl_parse.py`는 추출한 `scene_chara` 또는 `scene_stage` BTLB 파일의 트랙,
+이벤트 시작 프레임·길이와 원본 페이로드를 보여줍니다. `--json`을 붙이면
+트랙의 시작·종료 참조를 포함한 전체 결과를 표준 출력으로 받습니다.
+
+```bash
+python3 btl_parse.py ./scene_chara_0540_00.btlb --limit 10
+python3 btl_parse.py ./scene_stage_0540_00.btlb --json > stage.json
+```
+
 ---
 
 ## 추출 후: ⭐ FBX로 바로 변환 (Noesis 불필요, MMD 아님)
@@ -242,6 +253,18 @@ python3 sifac_convert.py IN OUT --check
 > **좌표계/UV:** Y-up이며 V축을 게임(좌상단)→FBX(좌하단)에 맞춰 뒤집습니다.
 > 방향/스케일은 임포터에서도 조정할 수 있습니다.
 
+### 카메라를 JSON 트랙으로 내보내기
+
+`sifac_camera.py`는 `.bscam` 또는 이 도구가 만든 바이너리 카메라 FBX에서 위치,
+회전 쿼터니언과 FOV를 읽어 Y-up JSON 트랙을 만듭니다. 카메라 FBX는 take의 시간
+구간을 유지합니다. `--fps`를 카메라 FBX에 지정하면 같은 재생 시간에 맞춰 샘플링하고,
+`.bscam`에 지정하면 원본 프레임 수를 유지한 채 프레임 간 시간을 바꿉니다.
+
+```bash
+python3 sifac_camera.py --in ./camera_0540.bscam --out ./camera.json
+python3 sifac_camera.py --in ./camera_0540.fbx --out ./camera.json --fps 30
+```
+
 > **BC7/BC6H 텍스처:** 표준 라이브러리만으로 raw·BC1~BC5를 디코드합니다.
 > 고급 BC7/BC6H는 `pip install texture2ddecoder` 가 있으면 디코드하고, 없으면
 > 해당 텍스처만 건너뜁니다(지오메트리/머티리얼은 정상 출력).
@@ -292,7 +315,8 @@ python3 sifac_anim_retarget.py --batch ./sifac_motions --outdir ./anim_out
 | `--prefab P` | 번들 스켈레톤 대신 특정 SIFAS 멤버 `.prefab`을 사용 |
 | `--start N` / `--end N` | 변환할 프레임 구간 (원본 프레임) |
 | `--step K` | 프레임 데시메이션 (예: `2` = 절반 키) |
-| `--song-length SEC` | SIFAS **노래 길이(초)**. SIFAC 클립이 더 길면 **앞부분을 잘라** 뒤쪽 SEC초만 남깁니다(춤의 끝이 노래 끝에 맞도록). 클립이 더 짧으면 그대로 둡니다 |
+| `--song-length SEC` | SIFAS 노래 길이(초). 모션이 더 길면 지정한 길이에 들어가는 프레임만 남깁니다 |
+| `--trim-mode front\|both\|back` | `front`는 앞을 잘라 끝을 맞춥니다(기본값). `both`는 양쪽을 잘라 가운데를 유지하고, `back`은 뒤를 잘라 시작을 맞춥니다 |
 | `--no-root-motion` | 무대 이동·상하 바운스(루트 모션) 생략 |
 | `--no-twist-bones` | 롤/트위스트 본(`*ArmRoll`/`*ForeArmRoll`) 구동 생략 (아래 참고) |
 | `--twist-strength X` | ArmRoll/ForeArmRoll을 **얼마나** 적용할지. `1.0`=게임값(기본), `0`=끔, `>1`=더 강하게 |
@@ -302,20 +326,19 @@ python3 sifac_anim_retarget.py --batch ./sifac_motions --outdir ./anim_out
 
 > **GUI:** 도구상자(`sifac_gui.py`)의 **③ 리타깃 → SIFAS** 탭에서 위 옵션을
 > 슬라이더·체크박스로 그대로 조절할 수 있습니다(ArmRoll 강도, 부드러움, 프레임
-> 간격, **노래 길이**, 모델에 굽기, 형식 선택, 일괄 폴더 처리). `bpy`는 ② 변환
+> 간격, **노래 길이와 자를 위치**, 모델에 굽기, 형식 선택, 일괄 폴더 처리). `bpy`는 ② 변환
 > 탭의 원클릭 설치를 그대로 씁니다.
 
-#### 노래 길이에 맞춰 앞부분 자르기 (`--song-length`)
+#### 노래 길이에 맞춰 자르기
 
-SIFAC 모션이 SIFAS 노래보다 길게 만들어진 경우가 있습니다. 노래 길이(초)를 주면
-**앞부분(인트로)을 잘라** 뒤쪽 길이만 남깁니다 — 춤의 **끝**이 노래의 끝에 맞도록.
-잘라낸 만큼 시작 시간이 0으로 다시 맞춰지고, 루트/무대 이동의 기준 프레임도 함께
-이동합니다. 클립이 노래보다 짧으면 그대로 둡니다.
+모션이 노래보다 길면 `--trim-mode`로 유지할 구간을 고릅니다. 첫 유지 프레임부터
+시간을 0으로 시작하고 루트 이동의 기준도 그 프레임으로 옮깁니다. 모션이 노래
+길이 안에 들어오면 전체 구간을 유지합니다. 모션 재생 속도는 원본을 따릅니다.
 
 ```bash
-# 90.5초짜리 노래에 맞춰, 더 긴 SIFAC 클립의 앞부분을 자름
+# 더 긴 클립의 시작 구간을 유지하고 뒷부분을 잘라냄
 python3 sifac_anim_retarget.py --sifac mot_06_maki_0510.fbx \
-    --out 0510.anim --song-length 90.5
+    --out 0510.anim --song-length 90.5 --trim-mode back
 ```
 
 #### 여러 형식으로 내보내기 (`--format`)

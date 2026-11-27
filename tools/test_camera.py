@@ -3,7 +3,7 @@
 """
 Self-tests for sifac_camera (no pytest, no real game assets required).
 
-Run:  python3 tools/tests/test_camera.py
+Run:  python3 tools/test_camera.py
 
 Builds CameraAnim objects directly and checks the dense-track sampling: base
 fallback, linear position/FOV interpolation, quaternion nlerp, frame timing,
@@ -17,11 +17,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sifac_camera as cam
 from sifac_scene import CameraAnim
-from sifac_mathutil import Vec3, Quat
+from sifac_mathutil import Vec3, Quat, euler_xyz_to_mat3, mat3_row_to_quat
 
 
 def _approx(a, b, eps=1e-4):
@@ -107,7 +107,7 @@ def test_fps_resample_changes_timing_not_count():
     assert t60["frame_count"] == t30["frame_count"] == 5
     assert _approx(t30["frames"][4]["t"], 4 / 30.0)
     assert _approx(t60["frames"][4]["t"], 4 / 60.0)
-    print("[ok] --fps changes frame timing, not frame count")
+    print("[ok] BSCM --fps changes playback rate")
 
 
 def _build_bscam_bytes():
@@ -130,8 +130,7 @@ def _build_bscam_bytes():
     assert len(header) == 116, len(header)
     tran = (struct.pack("<IIfff", 0, 0, 0.0, 0.0, 0.0)
             + struct.pack("<IIfff", 2, 0, 2.0, 4.0, 6.0))
-    fov = (struct.pack("<IIfff", 0, 0, 40.0, 0.0, 0.0)
-           + struct.pack("<IIfff", 2, 0, 60.0, 0.0, 0.0))
+    fov = struct.pack("<IIfIIf", 0, 0, 40.0, 2, 0, 60.0)
     return header + tran + fov
 
 
@@ -153,6 +152,98 @@ def test_end_to_end_bscam_parse_and_convert():
         print("[ok] end-to-end: synthetic .bscam -> parse -> dense track JSON")
 
 
+def test_fbx_camera_uses_take_duration_and_fov():
+    from sifac_fbx import write_camera_fbx
+
+    q0 = mat3_row_to_quat(euler_xyz_to_mat3(Vec3(.15, .21, -.23)))
+    q1 = mat3_row_to_quat(euler_xyz_to_mat3(Vec3(.33, -.4, .57)))
+    with tempfile.TemporaryDirectory() as d:
+        output = {}
+        for up in ("y", "z"):
+            source = CameraAnim(name="camera", end_frame=121, fps=30,
+                                base_pos=Vec3(0, 2, 1), base_rot=q0, base_fov=52.)
+            source.translation = [(0, Vec3(0, 2, 1)), (60, Vec3(4, -5, 6))]
+            source.rotation = [(0, q0), (90, q1)]
+            source.fov = [(0, 52.), (121, 76.)]
+            path = Path(d) / f"{up}.fbx"
+            out = Path(d) / f"{up}.json"
+            write_camera_fbx(path, source, up_axis=up)
+            cam.convert_file(path, out, fps=24, scale=2, verbose=False)
+            result = json.loads(out.read_text())
+            assert result["up_axis"] == "y" and result["fps"] == 24
+            assert result["frame_count"] == 98
+            for index, pos, fov, q in ((0, [0., 4., 2.], 52., q0),
+                                       (72, [8., -10., 12.], 69.8512, q1),
+                                       (97, [8., -10., 12.], 76., q1)):
+                row = result["frames"][index]
+                assert row["pos"] == pos and _approx(row["fov"], fov)
+                assert _approx(abs(sum(a * b for a, b in zip(row["rot"], (q.x, q.y, q.z, q.w)))), 1., 2e-6)
+            assert _approx(result["frames"][-1]["t"], 121 / 30, 1e-6)
+            output[up] = result
+        assert output["y"]["frames"][-1] == output["z"]["frames"][-1]
+    print("[ok] toolkit Y/Z camera take duration, FOV, position and quaternion")
+
+
+def test_fbx_camera_static_and_bounded_parser():
+    from sifac_fbx import write_camera_fbx
+    from sifac_fbx_encode import parse_fbx
+    import struct
+
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "static.fbx"
+        source = CameraAnim(name="still", end_frame=2, fps=30., base_pos=Vec3(7, -3, 2),
+                            base_fov=62.)
+        write_camera_fbx(path, source)
+        result = cam._fbx_camera_track(path)
+        assert result["fps"] == 60. and result["frame_count"] == 5
+        assert all(row["pos"] == [7., -3., 2.] and row["fov"] == 62. for row in result["frames"])
+
+        broken = bytearray(path.read_bytes())
+        struct.pack_into("<I", broken, 27, 20)
+        try:
+            parse_fbx(bytes(broken))
+        except ValueError as exc:
+            assert "node bounds" in str(exc)
+        else:
+            raise AssertionError("out-of-range FBX end offset was accepted")
+
+        source.translation = [(i, Vec3(i, i, i)) for i in range(65)]
+        source.end_frame = 64
+        write_camera_fbx(path, source)
+        try:
+            parse_fbx(path.read_bytes(), max_array_bytes=16)
+        except ValueError as exc:
+            assert "array data exceeds" in str(exc)
+        else:
+            raise AssertionError("FBX compression limit was ignored")
+    print("[ok] static camera properties and malformed FBX bounds")
+
+
+def test_output_cannot_alias_camera_input():
+    from sifac_fbx import write_camera_fbx
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        source, hardlink = root / "camera.fbx", root / "hardlink.json"
+        write_camera_fbx(source, CameraAnim(name="camera", end_frame=0, fps=60))
+        original = source.read_bytes()
+        os.link(source, hardlink)
+        targets = [source, hardlink]
+        if os.name != "nt":
+            symlink = root / "symlink.json"
+            symlink.symlink_to(source)
+            targets.append(symlink)
+        for destination in targets:
+            try:
+                cam.convert_file(source, destination, verbose=False)
+            except ValueError as exc:
+                assert "different files" in str(exc)
+            else:
+                raise AssertionError("camera source could be overwritten")
+            assert source.read_bytes() == destination.read_bytes() == original
+    print("[ok] camera output rejects identical paths and file aliases")
+
+
 ALL_TESTS = [
     test_base_fallback,
     test_linear_position_and_fov,
@@ -161,6 +252,9 @@ ALL_TESTS = [
     test_json_roundtrip_and_schema,
     test_fps_resample_changes_timing_not_count,
     test_end_to_end_bscam_parse_and_convert,
+    test_fbx_camera_uses_take_duration_and_fov,
+    test_fbx_camera_static_and_bounded_parser,
+    test_output_cannot_alias_camera_input,
 ]
 
 
