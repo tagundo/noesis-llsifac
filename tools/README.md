@@ -258,7 +258,8 @@ python3 sifac_convert.py IN OUT --check
 `sifac_camera.py`는 `.bscam` 또는 이 도구가 만든 바이너리 카메라 FBX에서 위치,
 회전 쿼터니언과 FOV를 읽어 Y-up JSON 트랙을 만듭니다. 카메라 FBX는 take의 시간
 구간을 유지합니다. `--fps`를 카메라 FBX에 지정하면 같은 재생 시간에 맞춰 샘플링하고,
-`.bscam`에 지정하면 원본 프레임 수를 유지한 채 프레임 간 시간을 바꿉니다.
+키 사이 회전은 Y-up으로 변환한 쿼터니언을 보간합니다. `.bscam`에 `--fps`를
+지정하면 원본 프레임 수를 유지한 채 프레임 간 시간을 바꿉니다.
 
 ```bash
 python3 sifac_camera.py --in ./camera_0540.bscam --out ./camera.json

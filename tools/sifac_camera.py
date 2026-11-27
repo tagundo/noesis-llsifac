@@ -201,7 +201,7 @@ def _fbx_curve(curve):
     return times, values
 
 
-def _fbx_sample(curve, time, default):
+def _fbx_sample(curve, time, default, interpolate=_lerp):
     if curve is None:
         return default
     times, values = curve
@@ -210,7 +210,7 @@ def _fbx_sample(curve, time, default):
         return values[0]
     if i == len(times):
         return values[-1]
-    return _lerp(values[i - 1], values[i], (time - times[i - 1]) / (times[i] - times[i - 1]))
+    return interpolate(values[i - 1], values[i], (time - times[i - 1]) / (times[i] - times[i - 1]))
 
 
 def _fbx_camera_track(path, fps=None, scale=1.0):
@@ -330,18 +330,32 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
         key = prop, axis
         return _fbx_sample(channels.get(key), time, base[key])
 
+    def quaternion(degrees):
+        matrix = euler_xyz_to_mat3(Vec3(*map(math.radians, degrees)))
+        if z_up:
+            matrix = [[row[0], row[2], -row[1]] for row in matrix]
+        return _as_tuple4(mat3_row_to_quat(matrix))
+
+    rotation_lanes = [channels.get(("Lcl Rotation", axis)) for axis in "XYZ"]
+    base_rot = quaternion([base["Lcl Rotation", axis] for axis in "XYZ"])
+    rotation = None
+    if any(lane is not None for lane in rotation_lanes):
+        x, y, z = rotation_lanes
+        if x is None or y is None or z is None or x[0] != y[0] or x[0] != z[0]:
+            raise ValueError("FBX camera rotation needs synchronized XYZ keys")
+        # The toolkit stores BSCM quaternion keys as Euler triples. Rebuild
+        # each quaternion before resampling to avoid flips at Euler singularities.
+        rotation = x[0], [quaternion(angles) for angles in zip(x[1], y[1], z[1])]
+
     frames = []
     previous_rot = None
     for f in range(last_frame + 1):
         elapsed = stop - start if f == last_frame else round(f * KTIME_SECOND / out_fps)
         time = start + elapsed
         pos = [sample("Lcl Translation", axis, time) for axis in "XYZ"]
-        angles = Vec3(*(math.radians(sample("Lcl Rotation", axis, time)) for axis in "XYZ"))
-        matrix = euler_xyz_to_mat3(angles)
         if z_up:
             pos = [pos[0], pos[2], -pos[1]]
-            matrix = [[row[0], row[2], -row[1]] for row in matrix]
-        rot = _as_tuple4(mat3_row_to_quat(matrix))
+        rot = _fbx_sample(rotation, time, base_rot, _nlerp_quat)
         if previous_rot is not None and sum(a * b for a, b in zip(previous_rot, rot)) < 0:
             rot = tuple(-value for value in rot)
         previous_rot = rot
@@ -353,8 +367,9 @@ def _fbx_camera_track(path, fps=None, scale=1.0):
             "frame_count": len(frames), "up_axis": "y", "frames": frames}
 
 
-def convert_file(cam_path, out_json, fps=None, scale=1.0, verbose=True):
-    path, output = Path(cam_path), Path(out_json)
+def convert_file(bscam_path, out_json, fps=None, scale=1.0, verbose=True):
+    """Convert a BSCM file or toolkit camera FBX to the camera JSON format."""
+    path, output = Path(bscam_path), Path(out_json)
     if path.resolve() == output.resolve() or (output.exists() and path.samefile(output)):
         raise ValueError("Camera input and JSON output must be different files")
     if path.suffix.lower() == ".fbx":

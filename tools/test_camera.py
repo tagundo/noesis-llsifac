@@ -139,7 +139,7 @@ def test_end_to_end_bscam_parse_and_convert():
         src = os.path.join(d, "cam.bscam")
         Path(src).write_bytes(_build_bscam_bytes())
         out = os.path.join(d, "cam.json")
-        cam.convert_file(src, out, verbose=False)
+        cam.convert_file(bscam_path=src, out_json=out, verbose=False)
         track = json.loads(Path(out).read_text(encoding="utf-8"))
         assert track["frame_count"] == 3
         frames = track["frames"]
@@ -182,6 +182,51 @@ def test_fbx_camera_uses_take_duration_and_fov():
             output[up] = result
         assert output["y"]["frames"][-1] == output["z"]["frames"][-1]
     print("[ok] toolkit Y/Z camera take duration, FOV, position and quaternion")
+
+
+def test_fbx_camera_fractional_rate_preserves_endpoint():
+    from sifac_fbx import write_camera_fbx
+
+    with tempfile.TemporaryDirectory() as d:
+        source = CameraAnim(name="camera", end_frame=121, fps=30., base_fov=42.)
+        source.translation = [(0, Vec3(0, 2, 1)), (121, Vec3(121, 2, 1))]
+        source.fov = [(0, 42.), (121, 60.)]
+        path = Path(d) / "camera.fbx"
+        write_camera_fbx(path, source)
+        fps = 30000 / 1001
+        track = cam._fbx_camera_track(path, fps=fps)
+        assert track["fps"] == fps and track["frame_count"] == 122
+
+        frames = track["frames"]
+        assert _approx(frames[1]["t"], 1 / fps, 1e-6)
+        assert _approx(frames[-2]["t"], 120 / fps, 1e-6)
+        assert _approx(frames[-2]["pos"][0], 120 * 30 / fps, 1e-6)
+        assert all(left["t"] < right["t"] for left, right in zip(frames, frames[1:]))
+        assert _approx(frames[-1]["t"], 121 / 30, 1e-6)
+        assert frames[-1]["pos"] == [121., 2., 1.] and frames[-1]["fov"] == 60.
+    print("[ok] fractional FBX sample rate preserves the authored endpoint")
+
+
+def test_fbx_camera_rotation_stays_continuous_across_euler_singularity():
+    from sifac_fbx import write_camera_fbx
+
+    first = mat3_row_to_quat(euler_xyz_to_mat3(Vec3(.12, math.radians(89.5), -.23)))
+    middle = mat3_row_to_quat(euler_xyz_to_mat3(Vec3(.12, math.radians(90.0), -.23)))
+    last = mat3_row_to_quat(euler_xyz_to_mat3(Vec3(.12, math.radians(90.5), -.23)))
+    with tempfile.TemporaryDirectory() as d:
+        for up in ("y", "z"):
+            source = CameraAnim(name="camera", end_frame=1, fps=60., base_rot=first)
+            source.rotation = [(0, first), (1, last)]
+            path = Path(d) / f"{up}.fbx"
+            write_camera_fbx(path, source, up_axis=up)
+            track = cam._fbx_camera_track(path, fps=120)
+            assert track["frame_count"] == 3
+            for row, expected in zip(track["frames"], (first, middle, last)):
+                actual = row["rot"]
+                norm = math.sqrt(sum(value * value for value in actual))
+                dot = abs(sum(a * b for a, b in zip(actual, (expected.x, expected.y, expected.z, expected.w)))) / norm
+                assert math.degrees(2 * math.acos(min(1., dot))) < .001
+    print("[ok] camera resampling preserves rotation through the Euler singularity")
 
 
 def test_fbx_camera_static_and_bounded_parser():
@@ -253,6 +298,8 @@ ALL_TESTS = [
     test_fps_resample_changes_timing_not_count,
     test_end_to_end_bscam_parse_and_convert,
     test_fbx_camera_uses_take_duration_and_fov,
+    test_fbx_camera_fractional_rate_preserves_endpoint,
+    test_fbx_camera_rotation_stays_continuous_across_euler_singularity,
     test_fbx_camera_static_and_bounded_parser,
     test_output_cannot_alias_camera_input,
 ]
