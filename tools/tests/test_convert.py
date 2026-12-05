@@ -561,7 +561,7 @@ def test_anim_twist_bones():
           "twist_strength 0 leaves roll bones at rest")
 
     # known export formats are exactly the supported set.
-    check(set(ar.EXPORT_FORMATS) == {"anim", "fbx", "glb", "gltf", "bvh"},
+    check(set(ar.EXPORT_FORMATS) == {"anim", "fbx", "glb", "gltf", "bvh", "unity"},
           "export format set")
 
 
@@ -693,6 +693,28 @@ def test_anim_dense_clip():
           "clip name kept from template by default")
     check(out["m_MuscleClip"]["m_ValueArrayReferencePose"] == [],
           "reference pose reset to empty (no length mismatch)")
+
+    # Retargeting can pass the sampled channels directly to the same writer.
+    # Use a decimated grid so the comparison also checks the in-between frames.
+    from copy import deepcopy
+    import sifac_anim_retarget as ar
+    times = [0, 2 / 59.94, 4 / 59.94]
+    rotations = [("root/Hips", [(0, 0, 0, 1), (0, .48, 0, .8772684879), (0, .6, 0, .8)])]
+    positions = [("root/Hips_Position", [(0, 1, 0), (.12, .94, .35), (.21, .98, .7)])]
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "comparison.anim"
+        ar.write_anim(p, "direct", times, rotations, positions, fps=60)
+        yaml_tree, *yaml_counts = ab.build_dense_clip(deepcopy(out), ab.parse_anim(p))
+    sampled = ab.sampled_clip("direct", times, rotations, positions)
+    direct_tree, *direct_counts = ab.build_dense_clip(deepcopy(out), sampled)
+    yaml_dense = yaml_tree["m_MuscleClip"]["m_Clip"]["data"]["m_DenseClip"]
+    direct_dense = direct_tree["m_MuscleClip"]["m_Clip"]["data"]["m_DenseClip"]
+    check(yaml_counts == direct_counts == [5, 7, 2] and
+          yaml_tree["m_ClipBindingConstant"] == direct_tree["m_ClipBindingConstant"],
+          "direct and YAML outputs use the same DenseClip frame and binding layout")
+    check(len(yaml_dense["m_SampleArray"]) == len(direct_dense["m_SampleArray"]) == 35 and
+          all(approx(a, b, 1e-8) for a, b in zip(yaml_dense["m_SampleArray"], direct_dense["m_SampleArray"])),
+          "direct and YAML outputs agree on native position and rotation lanes")
 
     # positive-exponent floats must parse (regex includes '+'), and a keyless
     # curve must be dropped without crashing.

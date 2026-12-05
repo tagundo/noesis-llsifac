@@ -143,6 +143,20 @@ def parse_anim(path):
             "rot": rot, "pos": pos}
 
 
+def sampled_clip(name, times, rotations, positions, sample_rate=60.0):
+    """Build the same curve input as parse_anim from the retargeter's samples."""
+    def keyed(curves):
+        tracks = {}
+        for path, values in curves:
+            if len(values) != len(times):
+                raise ValueError("sample count does not match the time grid for %s" % path)
+            tracks[path] = list(zip(times, values))
+        return tracks
+
+    return {"name": name, "sample_rate": sample_rate, "stop": times[-1] if times else 0.0,
+            "rot": keyed(rotations), "pos": keyed(positions)}
+
+
 def crc32_path(path_str):
     """Unity's transform-path hash used in genericBindings / binary curves."""
     return zlib.crc32(path_str.encode("utf-8")) & 0xffffffff
@@ -363,17 +377,28 @@ def build_dense_clip(tree, anim, clip_name=None, sample_rate=60.0):
 
 def inject(template, anim, out, clip_name=None, sample_rate=60.0,
            target=None, verbose=True):
+    try:
+        return inject_curves(template, parse_anim(anim), out, clip_name=clip_name,
+                             sample_rate=sample_rate, target=target, verbose=verbose)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+
+
+def inject_curves(template, parsed, out, clip_name=None, sample_rate=60.0,
+                  target=None, verbose=True):
+    """Inject in-memory curve data into a new copy of a template bundle."""
+    if not HAVE_UNITYPY:
+        raise ValueError("UnityPy is required: pip install UnityPy")
     env = UnityPy.load(str(template))
-    parsed = parse_anim(anim)
     targets = [o for o in env.objects
                if (o.type.name if hasattr(o.type, "name") else "") == "AnimationClip"]
     if not targets:
-        raise SystemExit("no AnimationClip in template bundle %s" % template)
+        raise ValueError("no AnimationClip in template bundle %s" % template)
     names = [o.read_typetree().get("m_Name") for o in targets]
     if target is not None:
         picks = [o for o, nm in zip(targets, names) if nm == target]
         if not picks:
-            raise SystemExit("no clip named %r in bundle (have: %s)"
+            raise ValueError("no clip named %r in bundle (have: %s)"
                              % (target, ", ".join(map(str, names))))
         reader = picks[0]
     else:
@@ -385,7 +410,7 @@ def inject(template, anim, out, clip_name=None, sample_rate=60.0,
     tree = reader.read_typetree()
 
     if not isinstance(tree.get("m_MuscleClip"), dict):
-        raise SystemExit(
+        raise ValueError(
             "template clip has no m_MuscleClip (runtime clip).  Run --inspect "
             "and share the output; this format isn't handled yet.")
 

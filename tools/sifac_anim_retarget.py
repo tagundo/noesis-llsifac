@@ -508,8 +508,10 @@ def _twist_curves(rot_seq, full_path, tbl, strength=1.0):
 # want the motion as a real Action on the armature.
 # --------------------------------------------------------------------------- #
 
-# file extension -> human label, used only for messages/validation
-EXPORT_FORMATS = ("anim", "fbx", "glb", "gltf", "bvh")
+# Output format names used by the CLI and exporters.
+DCC_FORMATS = ("fbx", "glb", "gltf", "bvh")
+EXPORT_FORMATS = ("anim", *DCC_FORMATS, "unity")
+UNITY_BUNDLE_SUFFIXES = {".bundle", ".unity", ".unity3d"}
 
 
 def _quat_wxyz(xyzw):
@@ -717,22 +719,45 @@ def _export_formats(ob, out_base, formats, verbose=True):
 
 
 
-def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
-                  prefab=None, skeleton_json=None,
-                  frame_start=None, frame_end=None, step=1,
-                  root_motion=True, twist_bones=True, twist_strength=1.0,
-                  smooth=0, formats=("anim",), target_model=None,
-                  song_length=None, verbose=True, source_rest=None, take=None):
-    if not HAVE_BPY:
-        raise RuntimeError("Blender's bpy module is required (pip install bpy).")
-    from sifac_motion_source import read_motion
-    from sifac_pose_geometry import pose_calibration
+def _output_formats(formats, bundle_template, bundle_target):
     formats = tuple(formats) if formats else ("anim",)
     bad = [f for f in formats if f not in EXPORT_FORMATS]
     if bad:
         raise ValueError("unknown export format(s): %s (known: %s)"
                          % (", ".join(bad), ", ".join(EXPORT_FORMATS)))
+    if bundle_template and "unity" not in formats:
+        return (*formats, "unity")
+    if not bundle_template and ("unity" in formats or bundle_target is not None):
+        raise ValueError("Unity bundle output and --bundle-target require --bundle-template")
+    return formats
 
+
+def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
+                  prefab=None, skeleton_json=None,
+                  frame_start=None, frame_end=None, step=1,
+                  root_motion=True, twist_bones=True, twist_strength=1.0,
+                  smooth=0, formats=("anim",), target_model=None,
+                  song_length=None, verbose=True, source_rest=None, take=None,
+                  bundle_template=None, bundle_target=None):
+    formats = _output_formats(formats, bundle_template, bundle_target)
+    out_base = os.path.splitext(str(out_anim))[0]
+    if "unity" in formats:
+        from sifac_anim_to_bundle import HAVE_UNITYPY, inject_curves, sampled_clip
+
+        if not HAVE_UNITYPY:
+            raise RuntimeError("UnityPy is required for Unity bundle output (pip install UnityPy).")
+        bundle_path = Path(out_anim)
+        if bundle_path.suffix.lower() not in UNITY_BUNDLE_SUFFIXES:
+            bundle_path = Path(out_base + ".bundle")
+        bundle_template = Path(bundle_template).resolve()
+        if not bundle_template.is_file():
+            raise ValueError("Unity bundle template must be an existing file")
+        if bundle_path.resolve() == bundle_template:
+            raise ValueError("choose a Unity bundle output path other than its template")
+    if not HAVE_BPY:
+        raise RuntimeError("Blender's bpy module is required (pip install bpy).")
+    from sifac_motion_source import read_motion
+    from sifac_pose_geometry import pose_calibration
     tbl, relpath, core, _ = load_skeleton(prefab, skeleton_json)
     # Real SIFAS game clips bind transforms by paths RELATIVE TO THE MEMBER
     # object (the one that carries the Animator): "Reference/Move/.../Hips".
@@ -885,7 +910,6 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
         pos_curves.append((full_path(hp), hp_pos))
 
     clip_name = clip_name or Path(sifac_fbx).stem
-    out_base = os.path.splitext(str(out_anim))[0]
     written = []
     if "anim" in formats:
         anim_path = out_anim if str(out_anim).lower().endswith(".anim") else out_base + ".anim"
@@ -895,8 +919,13 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
             print("[ok] %s  (%d frames, %d rotation curves, %d position curves)"
                   % (anim_path, len(frames), len(rot_curves), len(pos_curves)))
 
+    if "unity" in formats:
+        curves = sampled_clip(clip_name, times, rot_curves, pos_curves)
+        inject_curves(bundle_template, curves, bundle_path, target=bundle_target, verbose=verbose)
+        written.append(str(bundle_path))
+
     # Other formats: bake the motion onto a SIFAS rig and export via Blender.
-    dcc = [f for f in formats if f != "anim"]
+    dcc = [f for f in formats if f in DCC_FORMATS]
     if dcc:
         # Drop everything except our rebuilt SIFAS rig first.  The imported SIFAC
         # *source* armature carries hundreds of hair/skirt/accessory/dynamic
@@ -947,11 +976,11 @@ def _argv():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Unity-free SIFAC -> SIFAS .anim retarget")
+    ap = argparse.ArgumentParser(description="Retarget SIFAC motion to SIFAS animation without Unity")
     ap.add_argument("--sifac", help="source SIFAC animation BMARC or FBX")
     ap.add_argument("--source-rest", metavar="MODEL", help="original SIFAC model in the same format as the motion")
     ap.add_argument("--take", metavar="NAME", help="skeletal take name for a BMARC with multiple animations")
-    ap.add_argument("--out", help="output .anim path")
+    ap.add_argument("--out", help="single output path or base name for multiple formats")
     ap.add_argument("--batch", help="folder of motions sharing one source model (FBX by default)")
     ap.add_argument("--outdir", help="output folder for --batch")
     ap.add_argument("--member", default=None,
@@ -980,6 +1009,11 @@ def main():
     ap.add_argument("--format", default="anim", metavar="LIST",
                     help="comma-separated output formats: %s (default: anim). "
                          "e.g. --format anim,fbx,glb" % ",".join(EXPORT_FORMATS))
+    ap.add_argument("--bundle-template", metavar="BUNDLE",
+                    help="also write a native Unity animation bundle using this extracted template; "
+                         "use --format unity for bundle-only output")
+    ap.add_argument("--bundle-target", metavar="CLIP",
+                    help="name of the template AnimationClip to replace (default: first)")
     ap.add_argument("--target-model", default=None, metavar="FBX",
                     help="for fbx/glb/bvh export: your SIFAS character FBX (mesh "
                          "+ armature). The motion is baked straight onto it by "
@@ -993,7 +1027,11 @@ def main():
                          "SEC seconds (the dance's finish aligns with the song's "
                          "end). Shorter clips are left as-is.")
     args = ap.parse_args(_argv())
-    formats = [f.strip().lower() for f in args.format.split(",") if f.strip()]
+    try:
+        formats = _output_formats([f.strip().lower() for f in args.format.split(",") if f.strip()],
+                                  args.bundle_template, args.bundle_target)
+    except ValueError as error:
+        ap.error(str(error))
 
     if args.batch:
         base = Path(args.batch)
@@ -1031,7 +1069,8 @@ def main():
                               smooth=args.smooth, formats=formats,
                               target_model=args.target_model,
                               song_length=args.song_length,
-                              source_rest=source_rest, take=args.take)
+                              source_rest=source_rest, take=args.take,
+                              bundle_template=args.bundle_template, bundle_target=args.bundle_target)
             except Exception as e:  # keep going through the batch
                 print("[fail] %s: %s" % (fb.name, e))
                 failures += 1
@@ -1047,7 +1086,8 @@ def main():
                   twist_strength=args.twist_strength,
                   smooth=args.smooth, formats=formats,
                   target_model=args.target_model,
-                  song_length=args.song_length, source_rest=args.source_rest, take=args.take)
+                  song_length=args.song_length, source_rest=args.source_rest, take=args.take,
+                  bundle_template=args.bundle_template, bundle_target=args.bundle_target)
     return 0
 
 

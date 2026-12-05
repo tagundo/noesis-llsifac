@@ -441,6 +441,25 @@ python3 sifac_anim_merge.py faithful.anim natural.anim out.anim
 
 ### Unity 번들로 주입 (`sifac_anim_to_bundle.py`)
 
+리타깃 결과를 UnityPy로 바로 번들에 넣을 수도 있습니다. `--bundle-template`을
+지정하면 요청한 출력 형식에 번들을 추가합니다. `--format unity`를 함께 쓰면
+리타깃 샘플에서 번들만 바로 생성합니다.
+
+```bash
+python3 sifac_anim_retarget.py \
+    --sifac mot_06_maki_0510.bmarc --source-rest mod_06_maki.bmarc \
+    --bundle-template original.unity3d --bundle-target ch0202_so2003 \
+    --format unity --out 0510.unity3d
+
+python3 sifac_anim_retarget.py --batch ./sifac_motions \
+    --source-rest mod_06_maki.bmarc --bundle-template original.unity3d \
+    --format unity --outdir ./bundle_out
+```
+
+일괄 변환은 원본 폴더 구조를 유지하고 각 모션의 파일명으로 `.bundle`을 씁니다.
+각 출력은 같은 템플릿의 복사본이며 기존 클립 이름과 번들 구조를 유지합니다.
+전체 곡 설치용 `.sifasmv`를 만들려면 곡과 무대, 타임라인을 별도로 구성해야 합니다.
+
 `.anim`은 Unity **에디터** 텍스트 자산입니다. 게임은 **AssetBundle**(바이너리
 `UnityFS`)을 읽으므로, 클립을 게임에 넣으려면 번들 안에 들어가야 합니다. Unity
 없이 번들을 **처음부터** 만드는 건 불안정하므로, 이 도구는 게임에서 추출한 **실제
