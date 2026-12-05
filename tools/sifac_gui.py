@@ -11,7 +11,7 @@ A small Tkinter front-end with three tabs:
   * **Convert** — drives ``sifac_convert.py``: extracted
     ``.bmarc`` / ``.btx`` / ``.bscam`` -> **FBX + PNG** (models, motions,
     cameras), fast and parallel, *no Noesis and no MMD*.
-  * **Retarget** — drives ``sifac_anim_retarget.py``: a SIFAC motion FBX ->
+  * **Retarget** — drives ``sifac_anim_retarget.py``: SIFAC BMARC or FBX ->
     a SIFAS clip, **without Unity's lossy Humanoid path**, with adjustable
     ArmRoll strength / smoothing and multi-format output (.anim / FBX / glTF /
     BVH).  Needs ``bpy`` (the same one-click install the Convert tab offers).
@@ -61,6 +61,7 @@ LANGS = [("en", "English"), ("ko", "한국어")]
 # Preset / engine option *ids* (stable); display labels live in STRINGS.
 EXTRACT_PRESETS = ["all", "models", "live", "textures"]
 CONVERT_PRESETS = ["all", "models", "animations", "cameras", "textures"]
+RETARGET_INPUTS = (".bmarc", ".fbx")
 
 STRINGS = {
     # chrome ----------------------------------------------------------------
@@ -146,15 +147,17 @@ STRINGS = {
     # retarget tab ----------------------------------------------------------
     "tab_retarget": {"en": "  ③ Retarget → SIFAS  ",
                      "ko": "  ③ 리타깃 → SIFAS  "},
-    "rt_input": {"en": "SIFAC motion FBX (or a folder in batch mode)",
-                 "ko": "SIFAC 모션 FBX (일괄 모드는 폴더)"},
+    "rt_input": {"en": "SIFAC motion (.bmarc or .fbx)",
+                 "ko": "SIFAC 모션 (.bmarc 또는 .fbx)"},
+    "rt_source_rest": {"en": "Source rest model", "ko": "원본 기준 자세 모델"},
+    "rt_filetypes": {"en": "BMARC and FBX files", "ko": "BMARC 및 FBX 파일"},
     "rt_output": {"en": "Output folder", "ko": "출력 폴더"},
     "rt_member": {"en": "Member name (optional — usually blank)",
                   "ko": "멤버 이름 (선택 — 보통 비움)"},
     "rt_prefab": {"en": "SIFAS member .prefab (optional)",
                   "ko": "SIFAS 멤버 .prefab (선택)"},
-    "rt_cb_batch": {"en": "Batch: input is a folder of .fbx",
-                    "ko": "일괄: 입력이 .fbx 폴더"},
+    "rt_cb_batch": {"en": "Batch: select a motion folder",
+                    "ko": "일괄 모드: 모션 폴더 선택"},
     "rt_cb_root": {"en": "Root / stage motion", "ko": "루트/무대 이동"},
     "rt_twist": {"en": "ArmRoll strength (0 = off, 1 = game value, >1 stronger)",
                  "ko": "ArmRoll 강도 (0 = 끔, 1 = 게임값, >1 강하게)"},
@@ -182,19 +185,18 @@ STRINGS = {
                              "(필요: pip install UnityPy)"},
     "rt_start": {"en": "▶ Start retarget", "ko": "▶ 리타깃 시작"},
     "rt_info": {
-        "en": "Retargets a SIFAC motion onto the SIFAS rig WITHOUT Unity's "
-              "lossy Humanoid path, and drives the SIFAS twist/roll bones so "
-              "the shoulder/elbow skin doesn't pinch. Needs bpy (one-click "
-              "install on the ② Convert tab). '.anim' drops straight into "
-              "Unity; FBX / glTF (.glb) / BVH open in any DCC.",
-        "ko": "SIFAC 모션을 Unity의 손실 Humanoid 경로 없이 SIFAS 리그로 "
-              "리타깃하고, SIFAS 트위스트/롤 본을 구동해 어깨·팔꿈치 살 접힘을 "
-              "막습니다. bpy 필요(② 변환 탭에서 원클릭 설치). '.anim'은 Unity에 "
-              "바로, FBX / glTF (.glb) / BVH는 어떤 DCC에서나 열립니다."},
-    "rt_err_input": {"en": "Pick a valid SIFAC .fbx file (or a folder in "
-                           "batch mode).",
-                     "ko": "유효한 SIFAC .fbx 파일(또는 일괄 모드에서는 폴더)을 "
-                           "선택하세요."},
+        "en": "For motion-only BMARC, choose the original model BMARC as the rest model. "
+              "For animation-only FBX, choose a matching skinned FBX. Batch uses the rest "
+              "model’s format, or FBX when the field is blank. Install bpy from the Convert tab.",
+        "ko": "모션 전용 BMARC에는 같은 캐릭터의 원본 모델 BMARC를, 애니메이션 전용 FBX에는 "
+              "같은 리그의 스킨이 포함된 FBX를 기준 자세 모델로 선택하세요. 일괄 모드는 기준 자세 "
+              "모델과 같은 형식만 처리하며, 비워 두면 FBX를 처리합니다. bpy는 변환 탭에서 설치하세요."},
+    "rt_err_input": {"en": "Pick a SIFAC .bmarc or .fbx file, or a folder in batch mode.",
+                     "ko": "SIFAC .bmarc 또는 .fbx 파일을 선택하세요. 일괄 모드에서는 폴더를 선택하세요."},
+    "rt_err_source_rest": {"en": "Pick a source rest model in .bmarc or .fbx format.",
+                           "ko": "원본 기준 자세 모델을 .bmarc 또는 .fbx 파일로 선택하세요."},
+    "rt_err_rest_format": {"en": "The motion and source rest model must use the same format.",
+                           "ko": "모션과 원본 기준 자세 모델은 같은 형식이어야 합니다."},
     "rt_err_fmt": {"en": "Pick at least one export format.",
                    "ko": "내보내기 형식을 하나 이상 선택하세요."},
     "run_retarget": {"en": "Retargeting…", "ko": "리타깃 실행 중…"},
@@ -614,6 +616,12 @@ class SifacGUI:
         self._tr(ttk.Button(main, command=self._pick_rin), "browse").grid(row=row, column=2, **pad)
 
         row += 1
+        self._tr(ttk.Label(main), "rt_source_rest").grid(row=row, column=0, sticky="w", **pad)
+        self.var_rsource_rest = tk.StringVar()
+        ttk.Entry(main, textvariable=self.var_rsource_rest).grid(row=row, column=1, sticky="ew", **pad)
+        self._tr(ttk.Button(main, command=self._pick_rsource_rest), "browse").grid(row=row, column=2, **pad)
+
+        row += 1
         self._tr(ttk.Label(main), "rt_output").grid(row=row, column=0, sticky="w", **pad)
         self.var_rout = tk.StringVar()
         ttk.Entry(main, textvariable=self.var_rout).grid(row=row, column=1, sticky="ew", **pad)
@@ -707,13 +715,25 @@ class SifacGUI:
         self._tr(ttk.Button(btns, command=lambda: self._open(self.var_rout)), "open_output").pack(side="left", padx=4)
 
     def _pick_rin(self) -> None:
-        if bool(self.var_rbatch.get()):
+        if self.var_rbatch.get():
             d = filedialog.askdirectory()
         else:
-            d = filedialog.askopenfilename(
-                filetypes=[("FBX", "*.fbx"), ("All files", "*.*")])
+            d = self._pick_retarget_file()
         if d:
             self.var_rin.set(d)
+
+    def _pick_rsource_rest(self) -> None:
+        suffix = Path(self.var_rin.get().strip()).suffix.lower()
+        chosen = self._pick_retarget_file(suffix if not self.var_rbatch.get() else "")
+        if chosen:
+            self.var_rsource_rest.set(chosen)
+
+    def _pick_retarget_file(self, suffix: str = "") -> str:
+        if suffix in RETARGET_INPUTS:
+            filetypes = [(suffix[1:].upper(), (f"*{suffix}", f"*{suffix.upper()}"))]
+        else:
+            filetypes = [(self.t("rt_filetypes"), ("*.bmarc", "*.BMARC", "*.fbx", "*.FBX"))]
+        return filedialog.askopenfilename(filetypes=filetypes)
 
     # -------------------------------------------------------------- helpers
 
@@ -988,12 +1008,23 @@ class SifacGUI:
             return
         inp = self.var_rin.get().strip()
         out = self.var_rout.get().strip()
+        source_rest = self.var_rsource_rest.get().strip()
         batch = bool(self.var_rbatch.get())
-        valid_in = (Path(inp).is_dir() if batch
-                    else (Path(inp).is_file() and inp.lower().endswith(".fbx")))
+        input_path = Path(inp)
+        input_format = input_path.suffix.lower()
+        valid_in = input_path.is_dir() if batch else input_path.is_file() and input_format in RETARGET_INPUTS
         if not inp or not valid_in:
             messagebox.showerror(self.t("err_input_title"), self.t("rt_err_input"))
             return
+        if source_rest:
+            rest_path = Path(source_rest)
+            rest_format = rest_path.suffix.lower()
+            if not rest_path.is_file() or rest_format not in RETARGET_INPUTS:
+                messagebox.showerror(self.t("err_input_title"), self.t("rt_err_source_rest"))
+                return
+            if not batch and input_format != rest_format:
+                messagebox.showerror(self.t("err_input_title"), self.t("rt_err_rest_format"))
+                return
         if not out:
             messagebox.showerror(self.t("err_output_title"), self.t("err_output_msg"))
             return
@@ -1031,6 +1062,8 @@ class SifacGUI:
         else:
             cmd += ["--sifac", inp,
                     "--out", str(Path(out) / (Path(inp).stem + ".anim"))]
+        if source_rest:
+            cmd += ["--source-rest", source_rest]
         cmd += ["--twist-strength", "%g" % float(self.var_rtwist.get()),
                 "--smooth", str(int(self.var_rsmooth.get())),
                 "--step", str(max(1, int(self.var_rstep.get()))),
