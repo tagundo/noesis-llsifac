@@ -169,20 +169,10 @@ STRINGS = {
     "rt_formats": {"en": "Export formats", "ko": "내보내기 형식"},
     "rt_target_model": {"en": "Bake onto my model FBX (fbx/glb, optional)",
                         "ko": "내 모델 FBX에 굽기 (fbx/glb, 선택)"},
-    "rt_cb_bundle": {"en": "Also inject into a Unity bundle (template needed)",
-                     "ko": "Unity 번들에도 주입 (템플릿 필요)"},
-    "rt_template": {"en": "Template bundle (.unity / .bundle)",
-                    "ko": "템플릿 번들 (.unity / .bundle)"},
-    "rt_err_template": {"en": "Bundle output needs a template bundle and single "
-                              "(non-batch) mode with the .anim format on.",
-                        "ko": "번들 출력은 템플릿 번들 + 단일(비일괄) 모드 + .anim "
-                              "형식이 필요합니다."},
-    "rt_bundle_running": {"en": "Injecting into bundle…", "ko": "번들 주입 중…"},
-    "rt_bundle_done": {"en": "Bundle written ✓", "ko": "번들 작성 완료 ✓"},
-    "rt_bundle_fail": {"en": "Bundle injection failed ✗ (code {rc}) — see log "
-                             "(needs: pip install UnityPy)",
-                       "ko": "번들 주입 실패 ✗ (코드 {rc}) — 로그 확인 "
-                             "(필요: pip install UnityPy)"},
+    "rt_cb_bundle": {"en": "Unity bundle", "ko": "Unity 번들"},
+    "rt_template": {"en": "Unity bundle template", "ko": "Unity 번들 템플릿"},
+    "rt_err_template": {"en": "Choose an existing template for Unity bundle output.",
+                        "ko": "Unity 번들 출력에 사용할 템플릿 파일을 선택하세요."},
     "rt_start": {"en": "▶ Start retarget", "ko": "▶ 리타깃 시작"},
     "rt_info": {
         "en": "For motion-only BMARC, choose the original model BMARC as the rest model. "
@@ -331,7 +321,6 @@ class SifacGUI:
         self._msgq: "queue.Queue[tuple]" = queue.Queue()
         self._pending_convert = False
         self._pending_retarget = False
-        self._pending_bundle = None
         self._proc = None
 
         root.title(self.t("title"))
@@ -1031,21 +1020,16 @@ class SifacGUI:
         formats = [name for name, var in (
             ("anim", self.var_fmt_anim), ("fbx", self.var_fmt_fbx),
             ("glb", self.var_fmt_glb), ("bvh", self.var_fmt_bvh)) if var.get()]
+        bundle_template = ""
+        if self.var_rbundle.get():
+            bundle_template = self.var_rtemplate.get().strip()
+            if not bundle_template or not Path(bundle_template).is_file():
+                messagebox.showerror(self.t("err_input_title"), self.t("rt_err_template"))
+                return
+            formats.append("unity")
         if not formats:
             messagebox.showerror(self.t("err_input_title"), self.t("rt_err_fmt"))
             return
-        # Optional: chain a Unity-bundle injection after the retarget.  Needs a
-        # template bundle, single (non-batch) mode and the .anim on (we inject
-        # the .anim).  Stored and kicked off when the retarget finishes.
-        self._pending_bundle = None
-        if bool(self.var_rbundle.get()):
-            tmpl = self.var_rtemplate.get().strip()
-            if batch or "anim" not in formats or not (tmpl and Path(tmpl).is_file()):
-                messagebox.showerror(self.t("err_input_title"), self.t("rt_err_template"))
-                return
-            anim_path = str(Path(out) / (Path(inp).stem + ".anim"))
-            bundle_path = str(Path(out) / (Path(inp).stem + ".unity"))
-            self._pending_bundle = (tmpl, anim_path, bundle_path)
         # The retarget engine needs bpy. Offer the same one-click install as the
         # Convert tab, then resume automatically when it finishes.
         if not self._bpy_installed():
@@ -1060,10 +1044,12 @@ class SifacGUI:
         if batch:
             cmd += ["--batch", inp, "--outdir", out]
         else:
-            cmd += ["--sifac", inp,
-                    "--out", str(Path(out) / (Path(inp).stem + ".anim"))]
+            suffix = ".unity" if bundle_template else ".anim"
+            cmd += ["--sifac", inp, "--out", str(Path(out) / (input_path.stem + suffix))]
         if source_rest:
             cmd += ["--source-rest", source_rest]
+        if bundle_template:
+            cmd += ["--bundle-template", bundle_template]
         cmd += ["--twist-strength", "%g" % float(self.var_rtwist.get()),
                 "--smooth", str(int(self.var_rsmooth.get())),
                 "--step", str(max(1, int(self.var_rstep.get()))),
@@ -1088,27 +1074,6 @@ class SifacGUI:
             pass
         self._begin("run_retarget")
         self._run_stream(cmd, "retarget_done")
-
-    def _start_bundle_inject(self) -> None:
-        """Kick off the Unity-bundle injection queued by _start_retarget."""
-        tmpl, anim_path, bundle_path = self._pending_bundle
-        self._pending_bundle = None
-        # the retarget exited 0; make sure the .anim it should have written is
-        # actually there before handing it to the injector (clearer than a
-        # downstream "file not found").
-        if not Path(anim_path).is_file():
-            self._set_running(False)
-            self._status_render = lambda: self.t("rt_bundle_fail", rc=2)
-            self.var_status.set(self.t("rt_bundle_fail", rc=2))
-            self._log("error", self.t("rt_bundle_fail", rc=2)
-                      + ("\nmissing: %s" % anim_path))
-            return
-        script = str(Path(__file__).resolve().parent / "sifac_anim_to_bundle.py")
-        cmd = [sys.executable, script, "--template", tmpl,
-               "--anim", anim_path, "--out", bundle_path]
-        self.var_status.set(self.t("rt_bundle_running"))
-        self._set_running(True)
-        self._run_stream(cmd, "bundle_done")
 
     @staticmethod
     def _parse_progress(line: str):
@@ -1168,10 +1133,9 @@ class SifacGUI:
             self._extractor.request_stop()
         if self._converter and self._worker and self._worker.is_alive():
             self._converter.request_stop()
-        # retarget / bundle run as subprocesses (no request_stop); kill the Popen
+        # Retarget runs in a subprocess.
         proc = getattr(self, "_proc", None)
         if proc is not None and proc.poll() is None:
-            self._pending_bundle = None   # don't chain after a manual stop
             try:
                 proc.terminate()
             except Exception:
@@ -1198,33 +1162,16 @@ class SifacGUI:
                     self._on_convert_done(payload[0])
                 elif kind == "retarget_done":
                     rc = payload[0]
+                    self._set_running(False)
                     if rc == 0:
+                        self._status_render = lambda: self.t("rt_done")
+                        self.var_status.set(self.t("rt_done"))
                         self._log("ok", self.t("rt_done"))
-                        if self._pending_bundle:
-                            self._start_bundle_inject()   # chain the injection
-                        else:
-                            self._set_running(False)
-                            self._status_render = lambda: self.t("rt_done")
-                            self.var_status.set(self.t("rt_done"))
                     else:
-                        self._pending_bundle = None
-                        self._set_running(False)
-                        self._status_render = lambda: self.t("rt_done_fail", rc=rc)
+                        self._status_render = lambda rc=rc: self.t("rt_done_fail", rc=rc)
                         self.var_status.set(self.t("rt_done_fail", rc=rc))
                         detail = f"\n{payload[1]}" if len(payload) > 1 else ""
                         self._log("error", self.t("rt_done_fail", rc=rc) + detail)
-                elif kind == "bundle_done":
-                    rc = payload[0]
-                    self._set_running(False)
-                    if rc == 0:
-                        self._status_render = lambda: self.t("rt_bundle_done")
-                        self.var_status.set(self.t("rt_bundle_done"))
-                        self._log("ok", self.t("rt_bundle_done"))
-                    else:
-                        self._status_render = lambda: self.t("rt_bundle_fail", rc=rc)
-                        self.var_status.set(self.t("rt_bundle_fail", rc=rc))
-                        detail = f"\n{payload[1]}" if len(payload) > 1 else ""
-                        self._log("error", self.t("rt_bundle_fail", rc=rc) + detail)
                 elif kind == "error":
                     self._set_running(False)
                     self._status_render = lambda: self.t("status_error")
