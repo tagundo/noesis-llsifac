@@ -252,28 +252,29 @@ python3 sifac_convert.py IN OUT --check
 
 ## ⭐ SIFAC 모션 → SIFAS 애니메이션 (Unity 없이 직접 리타깃)
 
-SIFAC(PS4/아케이드) 모션 FBX를 **SIFAS(스쿠스타)용 `.anim` 클립**으로 곧바로
-바꿉니다. **Unity의 Humanoid 리타깃을 거치지 않습니다.**
+SIFAC(PS4/아케이드) 모션 BMARC 또는 FBX를 SIFAS용 `.anim` 클립으로 변환합니다.
+두 모델의 원본 기준 자세에서 관절 축을 맞춘 뒤 매 프레임의 골반, 팔다리, 손바닥과
+손가락 방향을 SIFAS의 뼈 길이에 맞춰 재구성합니다.
 
-> **왜 Humanoid를 피하나요?** 보통은 모션을 Humanoid로 임포트해 Unity가
-> 리타깃하게 두는데, Humanoid 리타깃은 **손실(lossy)** 입니다 — 머슬 공간으로
-> 클램프하고, 본 길이를 정규화하며, Humanoid가 아닌 본은 전부 버립니다. 그래서
-> 결과가 “반쪽짜리” 모션이 됩니다. 이 도구는 두 리그가 **같은 코어 스켈레톤**을
-> 공유한다는 점을 이용해, 각 본이 **자기 rest에서 회전한 양을 월드 공간에서**
-> SIFAS 리그로 옮깁니다(`dW = W_pose · W_rest⁻¹`). 월드 회전량은 두 리그가
-> 본의 로컬 축을 다르게 잡아도 **꼬임(twist) 없이** 그대로 전달됩니다 — 로컬
-> `matrix_basis`를 복사하면 축 차이만큼 비틀려 보이지만(=기괴한 움직임), 이
-> 방식은 실제 SIFAS 메시에 적용해 자연스러운 포즈를 확인했습니다.
+원본 BMA 키를 직접 읽는 BMARC 경로에서는 원본 모델의 BML 뼈대를 함께 엽니다.
+FBX 경로에서는 Blender로 재생 자세를 읽습니다. 스킨이 없는 모션 전용 FBX의
+기준 자세는 첫 프레임에서 유도될 수 있으므로, 같은 캐릭터의 원본 기준 자세 FBX를 지정하세요.
 
 ```bash
-# Blender 파이썬 모듈이 필요합니다 (FBX 변환과 동일):  pip install bpy
+# Blender 파이썬 모듈이 필요합니다. pip install bpy
 
-# 한 개 변환
+# 원본 BMA 모션과 모델 BML로 변환
 python3 sifac_anim_retarget.py \
-    --sifac mot_06_maki_0510.fbx --out 0510.anim --name "0510 Daring"
+    --sifac mot_06_maki_0510.bmarc --source-rest mod_06_maki.bmarc \
+    --out 0510.anim --name "0510 Daring"
 
-# 폴더 전체 일괄 변환
-python3 sifac_anim_retarget.py --batch ./sifac_motions --outdir ./anim_out
+# 모션 전용 FBX와 동일한 원본 기준 자세 FBX 사용
+python3 sifac_anim_retarget.py \
+    --sifac mot_06_maki_0510.fbx --source-rest mod_06_maki.fbx --out 0510.anim
+
+# 같은 캐릭터의 BMARC 모션 폴더 일괄 변환
+python3 sifac_anim_retarget.py --batch ./sifac_motions \
+    --source-rest mod_06_maki.bmarc --outdir ./anim_out
 ```
 
 > **경로(중요):** 실제 SIFAS 게임 `.anim`은 본 경로를 **멤버 오브젝트 기준
@@ -285,8 +286,10 @@ python3 sifac_anim_retarget.py --batch ./sifac_motions --outdir ./anim_out
 
 | 옵션 | 의미 |
 |------|------|
-| `--sifac FBX` / `--out ANIM` | 입력 SIFAC 모션 FBX / 출력 `.anim` |
-| `--batch DIR` / `--outdir DIR` | 폴더 안 모든 `.fbx`를 일괄 변환 |
+| `--sifac MOTION` / `--out ANIM` | 입력 SIFAC 모션 BMARC 또는 FBX와 출력 `.anim` |
+| `--source-rest MODEL` | 모션과 같은 형식의 원본 SIFAC 기준 모델 |
+| `--take NAME` | 여러 애니메이션이 든 BMARC에서 읽을 모션 이름 |
+| `--batch DIR` / `--outdir DIR` | 기준 모델과 같은 확장자의 모션을 일괄 변환. 기준 모델 생략 시 FBX |
 | `--member 이름` | (선택) 경로 접두어. 기본은 **없음**(게임 클립과 동일한 멤버 상대경로). 애니메이터가 멤버 위에 있을 때만 지정 |
 | `--name 이름` | 클립 이름 (기본: 파일명) |
 | `--prefab P` | 번들 스켈레톤 대신 특정 SIFAS 멤버 `.prefab`을 사용 |
@@ -397,19 +400,9 @@ SIFAS 게임 클립은 이 본들을 구동해 비틀림을 분산시킵니다. 
 > 공유하므로 번들 스켈레톤으로 충분하고, 특정 코스튬에 정확히 맞추려면
 > `--prefab`로 그 캐릭터의 멤버 프리팹을 가리키세요.
 
-> **Direct SIFAC→SIFAS animation retarget (English):** converts a SIFAC motion
-> FBX straight to a SIFAS generic `.anim`, **bypassing Unity's lossy Humanoid
-> retargeting**. It copies each shared bone's rest-relative local rotation from
-> the SIFAC rig onto the SIFAS rig (both share the core skeleton), then reads it
-> back in Unity space and writes rotation curves + a Hips position curve with a
-> correct `ClipBindingConstant` (CRC32 path hashes). Needs `pip install bpy`.
-> The coordinate maths is validated by a rest round-trip (~0.04°) and a
-> hierarchy replay (~0.1°), with left/right bones matching exactly. It also
-> drives the SIFAS **twist/roll bones** (`*ArmRoll`/`*ForeArmRoll`) the way the
-> shipped game clips do — `ArmRoll = −½·twist(Arm)`, `ForeArmRoll = +½·twist(Hand)`
-> about the limb's X axis — so the shoulder/elbow skin doesn't pinch on hard
-> twists (disable with `--no-twist-bones`). Fast arm motion is kept faithfully;
-> `--smooth N` is an optional low-pass if you prefer the softer Humanoid feel.
+**Direct retargeting** reads an original motion BMARC and its original model BMARC,
+or an FBX and its matching source bind. It matches authored joint directions to
+the target skeleton and writes member-relative Unity Generic animation curves.
 
 ### 팔만 자연스럽게: 충실한 본체 + Humanoid 팔 병합 (`sifac_anim_merge.py`)
 

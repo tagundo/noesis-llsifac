@@ -25,6 +25,7 @@ drives it — one isolated subprocess per file::
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -91,12 +92,18 @@ def _interp(a, b, t):
     if isinstance(a, Vec3):
         return Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
                     a.z + (b.z - a.z) * t)
-    # quaternion (nlerp, shortest path)
+    # Match the source player's shortest-path spherical interpolation.
+    a, b = a.normalized(), b.normalized()
     d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
     from sifac_mathutil import Quat
     bb = b if d >= 0 else Quat(-b.x, -b.y, -b.z, -b.w)
-    q = Quat(a.x + (bb.x - a.x) * t, a.y + (bb.y - a.y) * t,
-             a.z + (bb.z - a.z) * t, a.w + (bb.w - a.w) * t)
+    wa, wb = 1 - t, t
+    if abs(d) < 0.9995:
+        angle = math.acos(abs(d))
+        sin_angle = math.sin(angle)
+        wa, wb = math.sin(wa * angle) / sin_angle, math.sin(wb * angle) / sin_angle
+    q = Quat(a.x * wa + bb.x * wb, a.y * wa + bb.y * wb,
+             a.z * wa + bb.z * wb, a.w * wa + bb.w * wb)
     return q.normalized()
 
 
@@ -426,7 +433,6 @@ def export_model(model, animations, out_path, texture_dir="", scale=1.0,
     # Z-up world.  Stand it upright (+90° X) so it exports cleanly and lands the
     # same way a SIFAS FBX does instead of on its side.  ``up_axis`` then only
     # picks the file's declared up axis: 'y' (SIFAS / DCC default) or 'z'.
-    import math
     for o in bpy.data.objects:
         if o.parent is None and o.type in {"ARMATURE", "MESH", "EMPTY"}:
             o.rotation_euler = (o.rotation_euler[0] + math.radians(90),
@@ -434,7 +440,7 @@ def export_model(model, animations, out_path, texture_dir="", scale=1.0,
     bpy.context.view_layer.update()
     bpy.ops.export_scene.fbx(
         filepath=str(out_path), use_selection=False, add_leaf_bones=False,
-        bake_anim=bool(animations), mesh_smooth_type='FACE',
+        bake_anim=bool(animations), bake_anim_simplify_factor=0.0, mesh_smooth_type='FACE',
         path_mode='COPY', embed_textures=False,
         axis_forward='-Z', axis_up=('Z' if up_axis == "z" else 'Y'))
 

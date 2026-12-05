@@ -4,33 +4,21 @@
 sifac_anim_retarget — Unity-free SIFAC -> SIFAS animation retarget
 ==================================================================
 
-Converts a SIFAC (PS4/Arcade) animation FBX directly into a SIFAS
+Converts a SIFAC (PS4/Arcade) BMARC or FBX motion into a SIFAS
 (School idol festival ALL STARS) ``.anim`` clip, **without going through
 Unity's Humanoid retargeting**.
 
-Why not Humanoid?
------------------
-The usual workflow imports the motion as a Humanoid clip and lets Unity
-retarget it.  Humanoid retargeting is *lossy*: it clamps to a muscle space,
-normalises bone lengths and drops every non-Humanoid bone, so the result is
-only "half" the original motion.  This tool keeps the motion faithful by
-copying each shared bone's **rest-relative local rotation** (Blender
-``matrix_basis``) straight from the SIFAC rig onto the SIFAS rig.  Both rigs
-share the same core skeleton, so the same joint bends the same way.
-
 How it works
 ------------
-1. Import the SIFAC animation FBX in Blender (``bpy``).
+1. Read the authored motion and the original SIFAC bind rig. A raw BMARC
+   motion can use the original model BMARC directly. An animation-only FBX
+   needs a separate matching rest FBX.
 2. Rebuild the SIFAS skeleton at its rest pose (bundled prefab data, or a
    prefab you point at).  The skeleton is built in Blender space with the
    fixed coordinate change ``B = Rx(+90)`` (Unity Y-up -> Blender Z-up).
-3. Per bone, aim the SIFAS bone where the SIFAC bone points in **absolute**
-   world space: ``W = G . W_sifac_pose . Cconv``.  ``G`` is a global frame
-   alignment (a signed permutation aligning the two rigs' body frames -- up,
-   named-right and toe-forward).  ``Cconv`` is a pure-twist per-bone
-   convention map (found at rest after aligning the rest bone directions), so
-   the SIFAS arms match the SIFAC arms even though the two rigs rest their
-   arms ~45 deg apart -- a plain rotation-from-rest copy would offset them.
+3. Compute SIFAS joint rotations from each authored pose, preserving limb
+   directions on the target's own bone lengths. Use the bind rigs to align
+   the roll axes and the target skeleton's local transform conventions.
 4. Undo ``B`` to return to Unity space and express each bone as a
    *local-to-parent* rotation -- exactly what a Unity ``.anim`` stores.
    Root/stage translation comes from the SIFAC pelvis, on ``Hips_Position``.
@@ -52,12 +40,13 @@ Usage
 -----
 Single file::
 
-    python3 sifac_anim_retarget.py --sifac mot_06_maki_0510.fbx \\
+    python3 sifac_anim_retarget.py --sifac mot_06_maki_0510.bmarc \\
+        --source-rest mod_06_maki.bmarc \\
         --out 0510.anim --member ch0004_co0019_member --name "0510 Daring"
 
 Batch a folder::
 
-    python3 sifac_anim_retarget.py --batch ./sifac_motions \\
+    python3 sifac_anim_retarget.py --batch ./sifac_motions --source-rest mod_06_maki.bmarc \\
         --outdir ./anim_out --member ch0004_co0019_member
 
 It also runs inside Blender (``blender -b --python sifac_anim_retarget.py --
@@ -451,6 +440,13 @@ def _twist_about_x(q):
     return 2.0 * math.atan2(q[0], q[3])
 
 
+def _quat_product(a, b):
+    x, y, z, w = a
+    i, j, k, r = b
+    return (w * i + x * r + y * k - z * j, w * j - x * k + y * r + z * i,
+            w * k + x * j - y * i + z * r, w * r - x * i - y * j - z * k)
+
+
 def _smooth_quat_seq(seq, window):
     """Light low-pass on a quaternion sequence.
 
@@ -490,10 +486,16 @@ def _twist_curves(rot_seq, full_path, tbl, strength=1.0):
     for roll, drv, factor in _TWIST_BONES:
         if roll not in tbl or drv not in rot_seq:
             continue
+        x, y, z, w = tbl[drv][1]
+        driver_inverse = (-x, -y, -z, w)
+        roll_bind = tbl[roll][1]
         seq = []
+        twist = 0.0
         for q in rot_seq[drv]:
-            half = 0.5 * factor * strength * _twist_about_x(q)
-            seq.append((math.sin(half), 0.0, 0.0, math.cos(half)))
+            current = _twist_about_x(_quat_product(driver_inverse, q))
+            twist += math.remainder(current - twist, math.tau)
+            half = 0.5 * factor * strength * twist
+            seq.append(_quat_product(roll_bind, (math.sin(half), 0.0, 0.0, math.cos(half))))
         _ensure_sign_continuity(seq)
         curves.append((full_path(roll), seq))
     return curves
@@ -715,73 +717,23 @@ def _export_formats(ob, out_base, formats, verbose=True):
 
 
 
-# Bones used to calibrate the global frame G.
-_G_BONES = ["Hips", "Head", "RightUpLeg", "LeftUpLeg", "RightFoot", "RightToeBase"]
-
-
-def _snap_signed_permutation(M):
-    """Snap a near-orthogonal 3x3 to the closest signed permutation matrix."""
-    cells = sorted(((abs(M[i][j]), i, j) for i in range(3) for j in range(3)),
-                   reverse=True)
-    out = [[0.0] * 3 for _ in range(3)]
-    rows, cols = set(), set()
-    for _v, i, j in cells:
-        if i in rows or j in cols:
-            continue
-        out[i][j] = 1.0 if M[i][j] >= 0 else -1.0
-        rows.add(i); cols.add(j)
-    return Matrix(out)
-
-
-def _body_frame(o):
-    """Orthonormal body frame [right | up | forward] (columns) from landmarks.
-
-    ``up`` = Hips->Head, ``right`` = Left->Right hip (named, so it carries the
-    rig's actual left/right -- including any mirror), ``forward`` = the toe
-    direction (resolves the front/back ambiguity a roughly planar standing
-    skeleton has).  Aligning these two frames pins facing AND handedness, which
-    position-only Kabsch cannot: it can pick a 180 deg yaw that walks the
-    character backwards.
-    """
-    def hd(n):
-        return (o.matrix_world @ o.data.bones[n].matrix_local).translation
-    up = (hd("Head") - hd("Hips")).normalized()
-    rt = hd("RightUpLeg") - hd("LeftUpLeg")
-    rt = (rt - up * rt.dot(up)).normalized()
-    toe = hd("RightToeBase") - hd("RightFoot")
-    toe = toe - up * toe.dot(up)
-    fwd = toe.normalized() if toe.length > 1e-9 else up.cross(rt).normalized()
-    rt = (rt - fwd * rt.dot(fwd)).normalized()
-    return Matrix((rt, up, fwd)).transposed()
-
-
-def _compute_G(src, ob, bones=_G_BONES):
-    """
-    Global frame alignment between the Blender-imported SIFAC space and the
-    prefab-built SIFAS (B) space, as a signed-permutation rotation, from the
-    two rigs' body frames (up / named-right / toe-forward).  Snapping cleans it
-    to an axis convention.  Falls back to nothing fancy -- the landmark bones
-    are all core body bones present in both rigs.
-    """
-    G = _body_frame(ob) @ _body_frame(src).inverted()
-    return _snap_signed_permutation([list(r) for r in G])
-
-
 def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   prefab=None, skeleton_json=None,
                   frame_start=None, frame_end=None, step=1,
                   root_motion=True, twist_bones=True, twist_strength=1.0,
                   smooth=0, formats=("anim",), target_model=None,
-                  song_length=None, verbose=True):
+                  song_length=None, verbose=True, source_rest=None, take=None):
     if not HAVE_BPY:
         raise RuntimeError("Blender's bpy module is required (pip install bpy).")
+    from sifac_motion_source import read_motion
+    from sifac_pose_geometry import pose_calibration
     formats = tuple(formats) if formats else ("anim",)
     bad = [f for f in formats if f not in EXPORT_FORMATS]
     if bad:
         raise ValueError("unknown export format(s): %s (known: %s)"
                          % (", ".join(bad), ", ".join(EXPORT_FORMATS)))
 
-    tbl, relpath, core, member_example = load_skeleton(prefab, skeleton_json)
+    tbl, relpath, core, _ = load_skeleton(prefab, skeleton_json)
     # Real SIFAS game clips bind transforms by paths RELATIVE TO THE MEMBER
     # object (the one that carries the Animator): "Reference/Move/.../Hips".
     # So no member prefix by default -- that was why the clip drove nothing.
@@ -793,20 +745,13 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
         return "%s/%s" % (member, rp) if member else rp
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.import_scene.fbx(filepath=str(sifac_fbx))
-    src = next((o for o in bpy.data.objects if o.type == 'ARMATURE'), None)
-    if src is None:
-        raise RuntimeError("No armature found in %s" % sifac_fbx)
-    act = src.animation_data.action if src.animation_data else None
-    scene = bpy.context.scene
-    fps = scene.render.fps / scene.render.fps_base
-
-    if act is not None:
-        f0, f1 = act.frame_range
-    else:
-        f0, f1 = scene.frame_start, scene.frame_end
+    source = read_motion(sifac_fbx, source_rest, take)
+    fps = source.fps
+    f0, f1 = source.start, source.stop
     f0 = int(math.ceil(f0)) if frame_start is None else int(frame_start)
     f1 = int(math.floor(f1)) if frame_end is None else int(frame_end)
+    if not math.isfinite(fps) or fps <= 0 or f0 > f1 or f0 < source.start or f1 > source.stop:
+        raise ValueError("Choose a frame range inside the source take.")
 
     # Trim the FRONT to the SIFAS song length.  SIFAC clips can run longer than
     # the song; keeping the TAIL lines the dance's finish up with the song's end,
@@ -827,7 +772,8 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   % (src_secs, song_length))
 
     ob, order = build_sifas_armature(tbl)
-    shared = [n for n in core if n in ob.pose.bones and n in src.pose.bones]
+    target_bind = {n: ob.matrix_world @ ob.data.bones[n].matrix_local for n in order}
+    shared = (set(core) | {"LeftToeBase"}) & target_bind.keys() & source.bind.keys()
 
     worst, wn = self_test(ob, tbl)
     if verbose:
@@ -835,55 +781,14 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     if worst > 1.0:
         print("[warn] rest round-trip error is high (%.3f deg) -- check the skeleton." % worst)
 
-    # --- retarget by ABSOLUTE world orientation (aim where SIFAC aims) ---
-    # The two rigs rest their ARMS in different poses (T- vs A-like): ~45 deg
-    # apart, while legs rest the same.  Transferring rotation-from-rest then
-    # offsets the arms by that 45 deg.  So instead we make each SIFAS bone point
-    # exactly where the (G-mapped) SIFAC bone points -- W = G . W_sifac_pose .
-    # Cconv -- where Cconv is a pure-twist convention map per bone.  Cconv is
-    # found at rest AFTER aligning the two rest bone directions, so it carries
-    # only the local-axis (roll) difference, not the rest-pose difference.
-    G = _compute_G(src, ob, _G_BONES)
-    G3 = G.to_3x3(); Gi3 = G3.inverted()
+    G3 = _B().to_3x3() @ source.to_unity
     Binv3 = _B().to_3x3().inverted()
+    evaluate_pose = pose_calibration(source.bind, target_bind, G3)
+    target_rest = {name: matrix.to_quaternion().to_matrix() for name, matrix in target_bind.items()}
     if verbose:
-        print("[align] global frame G = %s" % [[int(x) for x in r] for r in G3])
+        print("[align] authored world axes = %s" % [[round(x) for x in r] for r in G3])
 
-    def src_rest(n):
-        return (src.matrix_world @ src.data.bones[n].matrix_local).to_3x3()
-
-    def pf_rest(n):
-        return (ob.matrix_world @ ob.data.bones[n].matrix_local).to_3x3()
-
-    src_rest_c = {n: src_rest(n) for n in shared}
-    pf_rest_c = {n: pf_rest(n) for n in order}
-
-    # Cconv aligns the two rests by their PHYSICAL bone direction -- the vector
-    # from a bone's head to its (longest) child's head.  We must NOT use the
-    # bone's local +Y for this: the prefab bones carry the Unity local axes,
-    # whose +Y runs sideways on the legs, so aligning +Y corrupts them.  The
-    # child direction is physical and corresponds between the two rigs.
-    def _head(o, n):
-        return (o.matrix_world @ o.data.bones[n].matrix_local).translation
-
-    primary_child = {}
-    for n in shared:
-        kids = [c for c in shared if tbl[c][0] == n]
-        primary_child[n] = (max(kids, key=lambda c: (_head(ob, c) - _head(ob, n)).length)
-                            if kids else None)
-
-    cconv = {}
-    for n in shared:
-        c = primary_child[n]
-        r_align = Matrix.Identity(3)
-        if c is not None:
-            us = _head(src, c) - _head(src, n)
-            up = _head(ob, c) - _head(ob, n)
-            if us.length > 1e-9 and up.length > 1e-9:
-                r_align = (G3 @ us.normalized()).rotation_difference(up.normalized()).to_matrix()
-        cconv[n] = (r_align @ G3 @ src_rest_c[n]).inverted() @ pf_rest_c[n]
-
-    rot_bones = [n for n in shared if tbl[n][0] is not None]
+    rot_bones = [n for n in order if n in shared and tbl[n][0] is not None]
     rot_seq = {n: [] for n in rot_bones}
     times = []
 
@@ -892,7 +797,7 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     # SIFAC Hips world delta from frame 0, moved into the prefab frame (G) then
     # Unity space, dropped into Hips_Position's local frame (height-scaled).
     hp = "Hips_Position"
-    do_root = (root_motion and hp in tbl and "Hips" in src.pose.bones)
+    do_root = (root_motion and hp in tbl and "Hips" in source.bind)
     if do_root:
         hp_parent = tbl[hp][0]
         hp_rest = Vector(tbl[hp][2])
@@ -907,64 +812,44 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
         # the stage (and flips its direction).  Hips->Head length is ~the same
         # on both rigs (so rscale ~= 1) and stays correct whatever the import
         # scale or orientation.
-        def _rig_size(o):
-            if "Head" not in o.data.bones or "Hips" not in o.data.bones:
-                return 0.0
-            head = (o.matrix_world @ o.data.bones["Head"].matrix_local).translation
-            hips = (o.matrix_world @ o.data.bones["Hips"].matrix_local).translation
-            return (head - hips).length
-        sifac_size = _rig_size(src)
-        sifas_size = _rig_size(ob)
-        rscale = (sifas_size / sifac_size) if sifac_size > 1e-6 else 1.0
+        rscale = 1.0
+        if "Head" in source.bind and {"Head", "Hips"} <= target_bind.keys():
+            sifac_size = (source.bind["Head"].translation - source.bind["Hips"].translation).length
+            sifas_size = (target_bind["Head"].translation - target_bind["Hips"].translation).length
+            if sifac_size > 1e-6:
+                rscale = sifas_size / sifac_size
         baseline = None
         hp_pos = []
         root_delta = []  # per-frame prefab-space Vector, for DCC bakes
 
     frames = list(range(f0, f1 + 1, max(1, step)))
+    if frames[-1] != f1:
+        frames.append(f1)
     n_frames = len(frames)
     prog_step = max(1, n_frames // 50)   # ~2% granularity
     for i, f in enumerate(frames):
-        scene.frame_set(f)
-        bpy.context.view_layer.update()
+        pose = source.pose_at(f)
         times.append((f - f0) / fps)
         if verbose and (i % prog_step == 0 or i + 1 == n_frames):
             print("[progress] retarget %d/%d" % (i + 1, n_frames), flush=True)
-        # prefab-frame world rotation per bone.  Absolute aiming for the arm
-        # chain (Arm/ForeArm/Hand/fingers) -- those rest ~45 deg apart and must
-        # land where SIFAC points.  Everything else (shoulders, chest, spine,
-        # neck, head, legs) uses the relative world-delta and keeps its natural
-        # SIFAS rest: absolute there would bake in SIFAC's T-pose baseline and
-        # hunch the shoulders / over-move the chest.
-        Wp = {}
-        for n in order:
-            if n in src_rest_c:
-                src_p = (src.matrix_world @ src.pose.bones[n].matrix).to_3x3()
-                if ("Arm" in n) or ("Hand" in n):
-                    Wp[n] = (G3 @ src_p) @ cconv[n]                 # absolute
-                else:
-                    dW = src_p @ src_rest_c[n].inverted()
-                    Wp[n] = (G3 @ dW @ Gi3) @ pf_rest_c[n]          # relative
+        anatomical = evaluate_pose(pose)
+        world = {}
+        for name in order:
+            parent = tbl[name][0]
+            if name in shared:
+                world[name] = anatomical[name]
+            elif parent in world:
+                world[name] = world[parent] @ (target_rest[parent].transposed() @ target_rest[name])
             else:
-                # Non-shared bone (e.g. SIFAS-only Spine2): it has no SIFAC
-                # source, so it stays at its REST relative to its parent -- but
-                # it must still FOLLOW that parent through the hierarchy.  If we
-                # froze it at the static rest world instead, a spinning Spine1
-                # would leave Spine2 behind, and its children (Neck, shoulders)
-                # would wind a full counter-turn on every body rotation.
-                p = tbl[n][0]
-                if p is not None and p in Wp:
-                    Wp[n] = Wp[p] @ (pf_rest_c[p].inverted() @ pf_rest_c[n])
-                else:
-                    Wp[n] = pf_rest_c[n]
-        # Unity world then local-to-parent rotation
-        Wu = {n: Binv3 @ Wp[n] for n in order}
+                world[name] = target_rest[name]
+        unity_world = {name: Binv3 @ matrix for name, matrix in world.items()}
         for n in rot_bones:
             p = tbl[n][0]
-            L = (Wu[p].inverted() @ Wu[n]) if p in Wu else Wu[n]
+            L = unity_world[p].transposed() @ unity_world[n] if p in unity_world else unity_world[n]
             q = L.to_quaternion()
             rot_seq[n].append((q.x, q.y, q.z, q.w))
         if do_root:
-            w = src.matrix_world @ src.pose.bones["Hips"].head
+            w = pose["Hips"].translation
             if baseline is None:
                 baseline = w.copy()
             d_prefab = G3 @ ((w - baseline) * rscale)   # prefab (Blender) space
@@ -1063,9 +948,11 @@ def _argv():
 
 def main():
     ap = argparse.ArgumentParser(description="Unity-free SIFAC -> SIFAS .anim retarget")
-    ap.add_argument("--sifac", help="source SIFAC animation FBX")
+    ap.add_argument("--sifac", help="source SIFAC animation BMARC or FBX")
+    ap.add_argument("--source-rest", metavar="MODEL", help="original SIFAC model in the same format as the motion")
+    ap.add_argument("--take", metavar="NAME", help="skeletal take name for a BMARC with multiple animations")
     ap.add_argument("--out", help="output .anim path")
-    ap.add_argument("--batch", help="folder of SIFAC FBX files to convert")
+    ap.add_argument("--batch", help="folder of motions sharing one source model (FBX by default)")
     ap.add_argument("--outdir", help="output folder for --batch")
     ap.add_argument("--member", default=None,
                     help="optional path prefix. Real SIFAS clips bind relative "
@@ -1116,12 +1003,17 @@ def main():
         # so a top-level-only scan found nothing ("no .fbx files").  Mirror the
         # source subfolder layout in the output so same-named files in different
         # folders don't collide.
+        source_rest = Path(args.source_rest).resolve() if args.source_rest else None
+        suffix = source_rest.suffix.lower() if source_rest is not None else ".fbx"
+        if suffix not in {".bmarc", ".fbx"}:
+            ap.error("--source-rest must be a BMARC or FBX model")
         files = sorted(p for p in base.rglob("*")
-                       if p.is_file() and p.suffix.lower() == ".fbx")
+                       if p.is_file() and p.suffix.lower() == suffix and p.resolve() != source_rest)
         if not files:
-            print("no .fbx files under", base, "(searched subfolders too)")
+            print(f"no {suffix} files under {base} (searched subfolders too)")
             return 1
-        print("[batch] %d .fbx file(s) under %s" % (len(files), base))
+        print(f"[batch] {len(files)} {suffix} file(s) under {base}")
+        failures = 0
         for fb in files:
             try:
                 rel = fb.relative_to(base).with_suffix(".anim")
@@ -1138,10 +1030,12 @@ def main():
                               twist_strength=args.twist_strength,
                               smooth=args.smooth, formats=formats,
                               target_model=args.target_model,
-                              song_length=args.song_length)
+                              song_length=args.song_length,
+                              source_rest=source_rest, take=args.take)
             except Exception as e:  # keep going through the batch
                 print("[fail] %s: %s" % (fb.name, e))
-        return 0
+                failures += 1
+        return int(failures > 0)
 
     if not args.sifac or not args.out:
         ap.error("--sifac and --out are required (or use --batch/--outdir)")
@@ -1153,7 +1047,7 @@ def main():
                   twist_strength=args.twist_strength,
                   smooth=args.smooth, formats=formats,
                   target_model=args.target_model,
-                  song_length=args.song_length)
+                  song_length=args.song_length, source_rest=args.source_rest, take=args.take)
     return 0
 
 

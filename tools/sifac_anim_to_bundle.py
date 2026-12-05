@@ -324,13 +324,10 @@ def build_dense_clip(tree, anim, clip_name=None, sample_rate=60.0):
         for _path, _attr, rows in columns:
             sample_array.extend(rows[fi] if fi < len(rows) else rows[-1])
 
-    # per-float-curve min/max, in the same order
-    value_delta = []
-    for _path, _attr, rows in columns:
-        width = len(rows[0]) if rows else 0
-        for c in range(width):
-            col = [r[c] for r in rows]
-            value_delta.append({"m_Start": min(col), "m_Stop": max(col)})
+    # Unity stores each curve's first and last samples in binding order.
+    last_frame = (frames - 1) * curve_count
+    value_delta = [{"m_Start": first, "m_Stop": last}
+                   for first, last in zip(sample_array[:curve_count], sample_array[last_frame:])]
 
     generic = [{"path": crc32_path(p), "attribute": a,
                 "script": {"m_FileID": 0, "m_PathID": 0},

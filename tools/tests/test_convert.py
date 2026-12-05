@@ -533,6 +533,13 @@ def test_anim_twist_bones():
     rot_seq = {"RightHand": drv, "RightArm": drv,
                "LeftHand": drv, "LeftArm": drv}
     tbl, _relpath, _core, _m = ar.load_skeleton()
+    rest_drivers = {driver: [tbl[driver][1]] for driver in rot_seq}
+    for roll, values in ar._twist_curves(rest_drivers, lambda n: n, tbl):
+        check(all(approx(a, b, 1e-6) for a, b in zip(values[0], tbl[roll][1])),
+              f"neutral driver keeps the {roll} bind rotation")
+    for driver in rot_seq:
+        parent, _, position = tbl[driver]
+        tbl[driver] = parent, (0, 0, 0, 1), position
     curves = ar._twist_curves(rot_seq, lambda n: n, tbl)
     got = {p: v[0] for p, v in curves}
     check("RightForeArmRoll" in got and "RightArmRoll" in got,
@@ -652,8 +659,9 @@ def test_anim_dense_clip():
     }
     anim = {
         "name": "mine", "sample_rate": 60.0, "stop": 1.0,
-        "pos": {"root/Hips_Position": [(0.0, (0.0, 1.0, 0.0)), (1.0, (0.0, 2.0, 0.0))]},
-        "rot": {"root/Hips": [(0.0, (0, 0, 0, 1)), (1.0, (0, 0, 0, 1))]},
+        "pos": {"root/Hips_Position": [(0.0, (3.0, 1.0, 0.0)), (0.5, (2.0, 6.0, 0.0)),
+                                       (1.0, (0.0, 2.0, 0.0))]},
+        "rot": {"root/Hips": [(0.0, (0, 0, 0, 1)), (0.5, (0, 0, 1, 0)), (1.0, (0, 0, 3, 4))]},
     }
     out, frames, ccount, nbind = ab.build_dense_clip(tree, anim, sample_rate=2.0)
     check(frames == 3, "frame count = stop*rate + 1")          # 1.0*2 + 1
@@ -661,8 +669,8 @@ def test_anim_dense_clip():
     check(nbind == 2, "two bindings (one pos, one rot)")
     dc = out["m_MuscleClip"]["m_Clip"]["data"]["m_DenseClip"]
     check(len(dc["m_SampleArray"]) == frames * ccount, "sample array is frame*curve")
-    # frame 0: position (0,1,0) then quaternion (0,0,0,1)
-    check(dc["m_SampleArray"][:7] == [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    # frame 0: position (3,1,0) then quaternion (0,0,0,1)
+    check(dc["m_SampleArray"][:7] == [3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
           "frame-major layout, position before rotation")
     # streamed/constant emptied; binding order = pos then rot
     sc = out["m_MuscleClip"]["m_Clip"]["data"]["m_StreamedClip"]
@@ -676,6 +684,11 @@ def test_anim_dense_clip():
           "binding typeID=4 (Transform) and CRC32 path hash")
     check(len(out["m_MuscleClip"]["m_ValueArrayDelta"]) == ccount,
           "value-array-delta has one entry per float curve")
+    deltas = out["m_MuscleClip"]["m_ValueArrayDelta"]
+    first_sample = (3., 1., 0., 0., 0., 0., 1.)
+    last_sample = (0., 2., 0., 0., 0., .6, .8)
+    check(deltas == [{"m_Start": first, "m_Stop": last} for first, last in zip(first_sample, last_sample)],
+          "value-array-delta stores the first and last dense samples of descending and oscillating curves")
     check(out["m_Name"] == "template_clip",
           "clip name kept from template by default")
     check(out["m_MuscleClip"]["m_ValueArrayReferencePose"] == [],
@@ -940,6 +953,10 @@ def test_anim_song_trim():
         for o in bpy.data.objects:
             o.select_set(o is src)
         bpy.context.view_layer.objects.active = src
+        source_rest = str(Path(td) / "rest.fbx")
+        bpy.ops.export_scene.fbx(filepath=source_rest, use_selection=True,
+                                 object_types={'ARMATURE'}, add_leaf_bones=False,
+                                 bake_anim=False)
         sfbx = str(Path(td) / "src.fbx")
         bpy.ops.export_scene.fbx(filepath=sfbx, use_selection=True,
                                  object_types={'ARMATURE'}, add_leaf_bones=False,
@@ -953,14 +970,21 @@ def test_anim_song_trim():
             return stop, min(times)
 
         full = str(Path(td) / "full.anim")
+        try:
+            ar.retarget_file(sfbx, full, "", verbose=False)
+        except ValueError as error:
+            rejected = "animation-only FBX has no skin bind" in str(error)
+        else:
+            rejected = False
+        check(rejected and not Path(full).exists(), "animation-only FBX requires a separate bind rig")
         ar.retarget_file(sfbx, full, "", clip_name="x", formats=("anim",),
-                         verbose=False)
+                         source_rest=source_rest, verbose=False)
         s_full, _ = stop_first(full)
         check(approx(s_full, 2.0, 0.05), "untrimmed clip keeps full 2.0 s")
 
         trim = str(Path(td) / "trim.anim")
         ar.retarget_file(sfbx, trim, "", clip_name="x", formats=("anim",),
-                         song_length=1.0, verbose=False)
+                         source_rest=source_rest, song_length=1.0, verbose=False)
         s_trim, first = stop_first(trim)
         check(approx(s_trim, 1.0, 0.05), "song-length 1.0 trims output to 1.0 s")
         check(approx(first, 0.0, 1e-6), "kept tail rebases to time 0")
@@ -968,9 +992,14 @@ def test_anim_song_trim():
         # a song longer than the clip leaves it untouched
         keep_all = str(Path(td) / "keepall.anim")
         ar.retarget_file(sfbx, keep_all, "", clip_name="x", formats=("anim",),
-                         song_length=99.0, verbose=False)
+                         source_rest=source_rest, song_length=99.0, verbose=False)
         s_keep, _ = stop_first(keep_all)
         check(approx(s_keep, 2.0, 0.05), "song longer than clip -> no trim")
+
+        sparse = str(Path(td) / "sparse.anim")
+        ar.retarget_file(sfbx, sparse, "", source_rest=source_rest, step=7, verbose=False)
+        s_sparse, _ = stop_first(sparse)
+        check(approx(s_sparse, s_full, 1e-6), "frame decimation retains the authored end frame")
 
 
 def main():
