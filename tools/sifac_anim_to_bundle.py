@@ -62,6 +62,8 @@ from pathlib import Path
 
 try:
     import UnityPy
+    from UnityPy.helpers.TypeTreeHelper import write_typetree
+    from UnityPy.streams import EndianBinaryWriter
     HAVE_UNITYPY = True
 except Exception:  # pragma: no cover - only exercised without UnityPy
     HAVE_UNITYPY = False
@@ -95,7 +97,7 @@ def parse_anim(path):
         cur_keys = []
         cur_path = None
 
-    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _anim_lines(path):
         if line.startswith("  m_Name:"):
             name = line.split(":", 1)[1].strip()
             continue
@@ -141,6 +143,12 @@ def parse_anim(path):
     flush()
     return {"name": name, "sample_rate": sample_rate, "stop": stop,
             "rot": rot, "pos": pos}
+
+
+def _anim_lines(path):
+    with Path(path).open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            yield line.rstrip("\r\n")
 
 
 def crc32_path(path_str):
@@ -357,15 +365,33 @@ def build_dense_clip(tree, anim, clip_name=None, sample_rate=60.0):
     tree["m_UseHighQualityCurve"] = False
     tree["m_Legacy"] = False
     tree["m_Compressed"] = False
-    # the runtime allocates from this size hint; cover the dense blob generously
-    tree["m_MuscleClipSize"] = len(sample_array) * 4 + len(value_delta) * 8 + 8192
     if clip_name:
         tree["m_Name"] = clip_name
     return tree, frames, curve_count, len(columns)
 
 
+def _muscle_size(reader, clip):
+    node = next(child for child in reader._get_typetree_node().m_Children
+                if child.m_Name == "m_MuscleClip")
+    writer = EndianBinaryWriter(endian=reader.reader.endian)
+    write_typetree(clip, node, writer, reader.assets_file)
+    return len(writer.bytes)
+
+
+def _match_avatar(reader, anim):
+    avatars = [obj for obj in reader.assets_file.objects.values() if obj.type.name == "Avatar"]
+    if len(avatars) != 1:
+        raise ValueError("The selected animation must have one Avatar in its bundle.")
+    paths = {path for _, path in avatars[0].read_typetree()["m_TOS"]}
+    matched = {**anim, **{kind: {path: keys for path, keys in anim[kind].items() if path in paths}
+                          for kind in ("pos", "rot")}}
+    if not matched["rot"]:
+        raise ValueError("No rotation curves match the selected Avatar. Check the member path prefix.")
+    return matched
+
+
 def inject(template, anim, out, clip_name=None, sample_rate=60.0,
-           target=None, verbose=True):
+           target=None, verbose=True, *, match_avatar=False):
     env = UnityPy.load(str(template))
     parsed = parse_anim(anim)
     targets = [o for o in env.objects
@@ -392,6 +418,11 @@ def inject(template, anim, out, clip_name=None, sample_rate=60.0,
             "template clip has no m_MuscleClip (runtime clip).  Run --inspect "
             "and share the output; this format isn't handled yet.")
 
+    if match_avatar:
+        parsed = _match_avatar(reader, parsed)
+    stock_size = _muscle_size(reader, tree["m_MuscleClip"])
+    padding = max(0, tree["m_MuscleClipSize"] - stock_size)
+
     if verbose:
         print("[inject] template clip   : '%s'  (%d bindings)"
               % (tree.get("m_Name"), len(tree["m_ClipBindingConstant"]["genericBindings"])))
@@ -400,8 +431,11 @@ def inject(template, anim, out, clip_name=None, sample_rate=60.0,
 
     tree, frames, ccount, nbind = build_dense_clip(
         tree, parsed, clip_name=clip_name, sample_rate=sample_rate)
+    # The serialized ClipMuscleConstant omits engine-side fields included in
+    # the stock size. Keep the template's allowance for this Unity version.
+    tree["m_MuscleClipSize"] = _muscle_size(reader, tree["m_MuscleClip"]) + padding
     reader.save_typetree(tree)
-    data = env.file.save()
+    data = env.file.save(packer="lz4")
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_bytes(data)
     if verbose:
@@ -433,6 +467,8 @@ def main():
     ap.add_argument("--target", default=None,
                     help="for a multi-clip bundle, the name of the clip to "
                          "replace (default: the first)")
+    ap.add_argument("--match-avatar", action="store_true",
+                    help="only write animation paths present in the donor's Avatar")
     args = ap.parse_args()
 
     if not HAVE_UNITYPY:
@@ -444,7 +480,8 @@ def main():
         return 0
     if args.template and args.anim and args.out:
         inject(args.template, args.anim, args.out,
-               clip_name=args.clip_name, sample_rate=args.fps, target=args.target)
+               clip_name=args.clip_name, sample_rate=args.fps, target=args.target,
+               match_avatar=args.match_avatar)
         return 0
     ap.error("use --inspect BUNDLE, or --template/--anim/--out together")
 
