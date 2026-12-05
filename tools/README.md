@@ -460,6 +460,34 @@ python3 sifac_anim_retarget.py --batch ./sifac_motions \
 각 출력은 같은 템플릿의 복사본이며 기존 클립 이름과 번들 구조를 유지합니다.
 전체 곡 설치용 `.sifasmv`를 만들려면 곡과 무대, 타임라인을 별도로 구성해야 합니다.
 
+캐릭터가 섞인 BMARC 폴더는 `--models-dir`로 원본 모델 폴더를 지정합니다.
+먼저 아래 명령으로 변환 계획을 확인하고, 준비된 파일을 변환하려면 `--plan-only`를 뺍니다.
+
+```bash
+python3 sifac_anim_retarget.py --batch ./sifac_motions --models-dir ./sifac_models \
+    --profiles ./cast.json --song-clocks ./clocks.json \
+    --format unity --outdir ./bundle_out --plan-only
+```
+
+예를 들어 `cast.json`은 캐릭터별 SIFAS 프리팹과 출력 번들 템플릿을 지정할 수 있습니다.
+프로필의 경로는 JSON 파일 위치를 기준으로 해석합니다. 같은 설정을 공유하면 CLI 옵션을 쓸 수 있습니다.
+
+```json
+{
+  "01_honoka": {"prefab": "targets/honoka.prefab", "bundle_template": "templates/honoka.bundle", "bundle_target": "honoka_stock"},
+  "09_nico": {"skeleton": "targets/nico.json", "bundle_template": "templates/nico.bundle", "bundle_target": "nico_stock"}
+}
+```
+
+`mot_01_honoka_…`의 원본 모델은 `mod_01_honoka.bmarc`로 찾고, 모션 내부의 테이크와 본 이름도 확인합니다.
+같은 이름의 원본 후보 내용이 서로 다르거나 `mod_01_honoka_…`처럼 접미사가 붙은 모델을 사용하려면 프로필에 `source_rest`를 명시하세요.
+테이크가 여러 개면 `--take`로 고를 수 있습니다. 충돌이나 입력 문제가 있는 항목은 계획에 이유가 표시되고,
+다른 항목은 계속 처리합니다. `--plan-only`는 출력 파일이나 폴더를 생성하지 않습니다.
+
+`--song-clocks`는 곡 번호별로 원본 시작과 끝 프레임을 선택합니다. 예를 들어
+`{"0550":{"start":600,"end":7526}}`를 지정합니다. 해당 곡의 범위가 빠졌거나
+테이크가 범위를 포함하지 않으면 계획에서 검토 대상으로 표시합니다.
+
 `.anim`은 Unity **에디터** 텍스트 자산입니다. 게임은 **AssetBundle**(바이너리
 `UnityFS`)을 읽으므로, 클립을 게임에 넣으려면 번들 안에 들어가야 합니다. Unity
 없이 번들을 **처음부터** 만드는 건 불안정하므로, 이 도구는 게임에서 추출한 **실제

@@ -975,14 +975,56 @@ def _argv():
     return sys.argv[1:]
 
 
+def _run_bmarc_batch(args, formats):
+    from sifac_bmarc_batch import plan_batch
+
+    jobs = plan_batch(args.batch, args.models_dir, args.outdir or "anim_out",
+                      profile_file=args.profiles, take=args.take, formats=formats, resolve_formats=_output_formats,
+                      song_clock_file=args.song_clocks,
+                      defaults={"member": args.member, "prefab": args.prefab, "skeleton": args.skeleton,
+                                "target_model": args.target_model, "bundle_template": args.bundle_template,
+                                "bundle_target": args.bundle_target})
+    failures = sum(job["status"] != "ready" for job in jobs)
+    if args.plan_only:
+        print(json.dumps({"jobs": jobs}, ensure_ascii=False, indent=2))
+        return int(failures > 0)
+
+    for job in jobs:
+        motion = Path(job["motion"])
+        if job["status"] != "ready":
+            print(f"[review] {motion}: {job['reason']}", file=sys.stderr)
+            continue
+        options = job["options"]
+        out = Path(job["output"])
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            retarget_file(motion, out, options.get("member"), clip_name=motion.stem,
+                          prefab=options.get("prefab"), skeleton_json=options.get("skeleton"),
+                          frame_start=job.get("source_start", args.start), frame_end=job.get("source_end", args.end),
+                          step=args.step,
+                          root_motion=not args.no_root_motion, twist_bones=not args.no_twist_bones,
+                          twist_strength=args.twist_strength, smooth=args.smooth, formats=job["formats"],
+                          target_model=options.get("target_model"), song_length=args.song_length,
+                          source_rest=options["source_rest"], take=job["take"],
+                          bundle_template=options.get("bundle_template"), bundle_target=options.get("bundle_target"))
+        except Exception as exc:  # Other actors can still finish the batch.
+            print(f"[fail] {motion}: {exc}", file=sys.stderr)
+            failures += 1
+    return int(failures > 0)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Retarget SIFAC motion to SIFAS animation without Unity")
     ap.add_argument("--sifac", help="source SIFAC animation BMARC or FBX")
     ap.add_argument("--source-rest", metavar="MODEL", help="original SIFAC model in the same format as the motion")
     ap.add_argument("--take", metavar="NAME", help="skeletal take name for a BMARC with multiple animations")
     ap.add_argument("--out", help="single output path or base name for multiple formats")
-    ap.add_argument("--batch", help="folder of motions sharing one source model (FBX by default)")
+    ap.add_argument("--batch", help="folder of motions (FBX or same-rest by default, BMARC with --models-dir)")
     ap.add_argument("--outdir", help="output folder for --batch")
+    ap.add_argument("--models-dir", help="original SIFAC model tree for strict multi-character BMARC batch matching")
+    ap.add_argument("--song-clocks", help="JSON mapping SIFAC song IDs to inclusive raw start/end frames")
+    ap.add_argument("--profiles", help="JSON object of optional per-cast source and target paths, keyed like 01_honoka")
+    ap.add_argument("--plan-only", action="store_true", help="print the strict BMARC batch plan without writing outputs")
     ap.add_argument("--member", default=None,
                     help="optional path prefix. Real SIFAS clips bind relative "
                          "to the member object (Animator on the member), so the "
@@ -1027,9 +1069,18 @@ def main():
                          "SEC seconds (the dance's finish aligns with the song's "
                          "end). Shorter clips are left as-is.")
     args = ap.parse_args(_argv())
+    formats = [f.strip().lower() for f in args.format.split(",") if f.strip()]
+    if args.models_dir or args.profiles or args.plan_only or args.song_clocks:
+        if not args.batch or not args.models_dir or args.source_rest or args.sifac:
+            ap.error("Strict BMARC planning needs --batch and --models-dir without --source-rest or --sifac.")
+        if args.song_clocks and any(value is not None for value in (args.start, args.end, args.song_length)):
+            ap.error("Use the per-song clock ranges or the global trim options.")
+        try:
+            return _run_bmarc_batch(args, formats)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
     try:
-        formats = _output_formats([f.strip().lower() for f in args.format.split(",") if f.strip()],
-                                  args.bundle_template, args.bundle_target)
+        formats = _output_formats(formats, args.bundle_template, args.bundle_target)
     except ValueError as error:
         ap.error(str(error))
 

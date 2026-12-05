@@ -1,0 +1,196 @@
+"""Resolve extracted SIFAC performer motion and bind models before batch retargeting."""
+
+from collections import defaultdict
+from functools import cache
+from hashlib import sha256
+import json
+from math import isfinite
+from pathlib import Path
+import re
+from struct import error as StructError
+from unicodedata import normalize
+from zlib import error as ZlibError
+
+from sifac_bmarc import parse_bmarc
+
+
+_CAST = r"[0-9]{2}_[a-z][a-z0-9]*"
+_MODEL = re.compile(rf"mod_({_CAST})(?:_.+)?\Z")
+_MOTION = re.compile(rf"mot_({_CAST})_.+\Z")
+_SONG = re.compile(rf"mot_{_CAST}_([0-9]{{4}})_.+\Z")
+_PATH_OPTIONS = ("source_rest", "prefab", "skeleton", "bundle_template", "target_model")
+_PROFILE_OPTIONS = (*_PATH_OPTIONS, "member", "bundle_target")
+_ARTICULATION = {"Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"}
+_INPUT_ERRORS = (OSError, ValueError, KeyError, IndexError, StructError, ZlibError)
+
+
+def _unique_object(items):
+    result = dict(items)
+    if len(items) != len(result):
+        raise ValueError("The character profile JSON contains a duplicate key.")
+    return result
+
+
+def _profiles(path):
+    if path is None:
+        return {}
+    path = Path(path).expanduser().resolve()
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    if not isinstance(data, dict):
+        raise ValueError("Character profiles must be an object keyed by SIFAC cast, such as 01_honoka.")
+    profiles = {}
+    for cast, profile in data.items():
+        if (not re.fullmatch(_CAST, cast) or not isinstance(profile, dict)
+                or set(profile) - set(_PROFILE_OPTIONS)
+                or any(not isinstance(value, str) or not value.strip() for value in profile.values())):
+            raise ValueError(f"Invalid character profile: {cast}")
+        profiles[cast] = {key: str((path.parent / Path(value).expanduser()).resolve()) if key in _PATH_OPTIONS else value
+                          for key, value in profile.items()}
+    return profiles
+
+
+def _song_clocks(path):
+    if path is None:
+        return None
+    data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Song clocks must be keyed by four-digit SIFAC song IDs.")
+    for song, span in data.items():
+        if (not re.fullmatch(r"[0-9]{4}", song) or not isinstance(span, dict) or set(span) != {"start", "end"}
+                or any(type(frame) is not int for frame in span.values()) or not 0 <= span["start"] < span["end"]):
+            raise ValueError(f"Choose an inclusive raw frame range for SIFAC song {song}.")
+    return data
+
+
+def _bmarc_files(root):
+    return sorted(path for path in root.rglob("*") if path.suffix.casefold() == ".bmarc" and path.is_file())
+
+
+def _key(pattern, name):
+    match = pattern.fullmatch(name.casefold())
+    return match[1] if match else None
+
+
+def _rig_names(names):
+    unique = set(names)
+    if len(unique) != len(names) or not _ARTICULATION <= unique:
+        raise ValueError("The source model has duplicate names or an incomplete performer bind skeleton.")
+    return unique
+
+
+def _take(motion, archive, cast, chosen):
+    clips = [clip for clip in archive.animations if chosen is None or clip.name == chosen]
+    if len(clips) != 1:
+        names = ", ".join(clip.name for clip in archive.animations) or "none"
+        raise ValueError(f"Choose an exact take for {motion.name} with --take. Available: {names}")
+    clip = clips[0]
+    if _key(_MOTION, clip.name) != cast:
+        raise ValueError("The motion file and authored take do not identify the same SIFAC cast.")
+    if not isfinite(clip.fps) or clip.fps <= 0 or clip.end_frame <= 0:
+        raise ValueError("The authored take has an invalid frame rate or duration.")
+    tracks = [track.bone_name for track in clip.tracks if track.translation or track.rotation or track.scale]
+    if not tracks or len(set(tracks)) != len(tracks):
+        raise ValueError("The authored take has no active bone tracks or repeats a bone name.")
+    return clip, set(tracks)
+
+
+def _read_motion(motion, cast, chosen):
+    raw = motion.read_bytes()
+    archive = parse_bmarc(raw, motion.stem)
+    clip, tracks = _take(motion, archive, cast, chosen)
+    identity = {"take": clip.name, "motion_sha256": sha256(raw).hexdigest(), "fps": clip.fps,
+                "end_frame": clip.end_frame}
+    embedded = [bone.name for bone in archive.model.bones] if archive.model is not None else []
+    return identity, tracks, embedded
+
+
+def _output_key(path):
+    return normalize("NFC", str(Path(path).resolve())).casefold()
+
+
+def plan_batch(motion_dir, models_dir, outdir, *, profile_file, take, defaults, formats, resolve_formats,
+               song_clock_file=None):
+    """Return deterministic jobs and explain entries that cannot be safely paired."""
+    motion_dir, models_dir, outdir = (Path(path).expanduser().resolve() for path in (motion_dir, models_dir, outdir))
+    if not motion_dir.is_dir() or not models_dir.is_dir():
+        raise ValueError("Choose existing motion and original model directories.")
+    profiles = _profiles(profile_file)
+    clocks = _song_clocks(song_clock_file)
+    models = defaultdict(list)
+    for path in _bmarc_files(models_dir):
+        if cast := _key(_MODEL, path.stem):
+            models[cast].append(path)
+
+    @cache
+    def digest(path):
+        return sha256(path.read_bytes()).hexdigest()
+
+    @cache
+    def rig(path):
+        model = parse_bmarc(path.read_bytes(), path.stem).model
+        return _rig_names([bone.name for bone in model.bones] if model is not None else [])
+
+    jobs, destinations = [], defaultdict(list)
+    for motion in _bmarc_files(motion_dir):
+        if not motion.stem.casefold().startswith("mot_"):
+            continue
+        cast = _key(_MOTION, motion.stem)
+        job = {"motion": str(motion), "cast": cast, "status": "needs_review"}
+        jobs.append(job)
+        try:
+            if cast is None:
+                raise ValueError("The motion filename does not declare an exact SIFAC cast key.")
+            options = {**defaults, **profiles.get(cast, {})}
+            identity, tracks, embedded = _read_motion(motion, cast, take)
+            job.update(identity)
+            if clocks is not None:
+                song = _key(_SONG, motion.stem)
+                if song is None or song != _key(_SONG, identity["take"]) or song not in clocks:
+                    raise ValueError("Choose an aligned frame range for the exact authored song ID.")
+                span = clocks[song]
+                if span["end"] > identity["end_frame"]:
+                    raise ValueError(f"The authored take does not cover the range for song {song}.")
+                job.update(song_id=song, source_start=span["start"], source_end=span["end"])
+            rest = None
+            if override := options.get("source_rest"):
+                rest = Path(override)
+                if rest.suffix.casefold() != ".bmarc" or _key(_MODEL, rest.stem) != cast:
+                    raise ValueError(f"The selected source_rest must be a model BMARC for {cast}.")
+            elif not embedded:
+                candidates = models[cast]
+                job["model_candidates"] = [str(path) for path in candidates]
+                exact = [path for path in candidates if path.stem.casefold() == f"mod_{cast}"]
+                if not exact:
+                    raise ValueError(f"No original mod_{cast}.bmarc. Select its exact model with source_rest in the profile.")
+                if len({digest(path) for path in exact}) != 1:
+                    raise ValueError(f"Ambiguous original mod_{cast}.bmarc models. Select source_rest in the profile.")
+                rest = exact[0]
+            names = _rig_names(embedded) if rest is None else rig(rest)
+            if missing := tracks - names:
+                raise ValueError("The source bind does not contain authored tracks: " + ", ".join(sorted(missing)))
+            for key in _PATH_OPTIONS[1:]:
+                if value := options.get(key):
+                    path = Path(value).expanduser().resolve()
+                    if not path.is_file():
+                        raise ValueError(f"The selected {key} file does not exist: {path}")
+                    options[key] = str(path)
+            options["source_rest"] = str(rest) if rest else None
+            output_formats = resolve_formats(formats, options.get("bundle_template"), options.get("bundle_target"))
+            out = outdir / motion.relative_to(motion_dir).with_suffix(".anim")
+            outputs = [str(out.with_suffix(".bundle" if fmt == "unity" else f".{fmt}")) for fmt in output_formats]
+            job.update(status="ready", options=options, formats=output_formats, output=outputs[0], outputs=outputs,
+                       rest_sha256=digest(rest) if rest else job["motion_sha256"], bound_tracks=len(tracks))
+            for output in set(outputs):
+                destinations[_output_key(output)].append(job)
+        except _INPUT_ERRORS as exc:
+            job["reason"] = str(exc)
+
+    if not jobs:
+        raise ValueError("No mot_*.bmarc files found under the motion directory.")
+    templates = {_output_key(job["options"]["bundle_template"]) for job in jobs if job["status"] == "ready"
+                 and job["options"].get("bundle_template")}
+    for path, claimants in destinations.items():
+        if len(claimants) > 1 or path in templates:
+            for job in claimants:
+                job.update(status="needs_review", reason=f"Output path collides with another job or input template: {path}")
+    return jobs

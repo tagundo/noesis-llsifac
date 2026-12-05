@@ -1,0 +1,151 @@
+"""Strict batch pairing and dispatch tests without Blender or game assets."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import sifac_anim_retarget as retarget
+import sifac_bmarc_batch as batch
+
+
+def parse_fixture(raw, stem):
+    if stem.casefold().startswith("mod_"):
+        names = ["Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"]
+        return SimpleNamespace(model=SimpleNamespace(bones=[SimpleNamespace(name=name) for name in names]))
+    track = SimpleNamespace(bone_name="LeftHand", translation=[], rotation=[(0, 0)], scale=[])
+    if raw == b"wrong actor":
+        stem = "mot_09_nico_0550_MTH"
+    clip = SimpleNamespace(name=stem, fps=60., end_frame=120, tracks=[track])
+    return SimpleNamespace(model=None, animations=[clip])
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.motion = self.root / "motions"
+        self.models = self.root / "models"
+        self.output = self.root / "output"
+        self.motion.mkdir()
+        self.models.mkdir()
+        parser = patch.object(batch, "parse_bmarc", side_effect=parse_fixture)
+        parser.start()
+        self.addCleanup(parser.stop)
+
+    def file(self, path, contents=b"fixture"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        return path
+
+    def run_cli(self, *extra, strict=True):
+        args = ["--batch", str(self.motion), "--outdir", str(self.output)]
+        if strict:
+            args += ["--models-dir", str(self.models)]
+        with patch.object(retarget, "_argv", return_value=args + list(extra)), redirect_stdout(StringIO()) as out:
+            with redirect_stderr(StringIO()) as err:
+                status = retarget.main()
+        return status, out.getvalue(), err.getvalue()
+
+    def test_each_song_uses_its_audio_aligned_source_range(self):
+        self.file(self.models / "mod_01_honoka.bmarc")
+        self.file(self.motion / "mot_01_honoka_0550_SML.bmarc")
+        self.file(self.motion / "mot_01_honoka_0551_SML.bmarc")
+        clocks = self.file(self.root / "clocks.json", b'{"0550":{"start":25,"end":100}}')
+        status, output, _ = self.run_cli("--song-clocks", str(clocks), "--plan-only")
+        self.assertEqual(status, 1)
+        first, second = json.loads(output)["jobs"]
+        self.assertEqual((first["song_id"], first["source_start"], first["source_end"]), ("0550", 25, 100))
+        self.assertEqual(second["status"], "needs_review")
+        with patch.object(retarget, "retarget_file") as called:
+            status, _, _ = self.run_cli("--song-clocks", str(clocks))
+        self.assertEqual(status, 1)
+        called.assert_called_once()
+        self.assertEqual((called.call_args.kwargs["frame_start"], called.call_args.kwargs["frame_end"]), (25, 100))
+
+    def test_plan_uses_cast_profiles_and_deduplicates_identical_originals(self):
+        honoka = self.file(self.models / "a" / "mod_01_honoka.bmarc")
+        self.file(self.models / "b" / "mod_01_honoka.bmarc")
+        self.file(self.models / "mod_01_other_0550.bmarc")
+        nico = self.file(self.models / "mod_09_nico.bmarc")
+        for name in ("mot_01_honoka_0550_SML.bmarc", "mot_09_nico_0540_MTH.bmarc"):
+            self.file(self.motion / name)
+        self.file(self.motion / "st001.bmarc")
+        template = self.file(self.root / "profile" / "honoka.unity3d")
+        profile = self.file(self.root / "profile" / "targets.json", json.dumps({
+            "01_honoka": {"bundle_template": "honoka.unity3d", "bundle_target": "HonokaStock"}
+        }).encode())
+        status, output, _ = self.run_cli("--profiles", str(profile), "--plan-only")
+        self.assertEqual(status, 0)
+        jobs = json.loads(output)["jobs"]
+        self.assertEqual([job["options"]["source_rest"] for job in jobs], [str(honoka), str(nico)])
+        self.assertEqual(jobs[0]["options"]["bundle_template"], str(template))
+        self.assertEqual(jobs[0]["options"]["bundle_target"], "HonokaStock")
+        self.assertEqual(jobs[0]["formats"], ["anim", "unity"])
+        self.assertEqual(jobs[1]["formats"], ["anim"])
+        self.assertFalse(self.output.exists())
+
+    def test_ambiguous_models_need_explicit_override_and_name_overlap_is_ignored(self):
+        first = self.file(self.models / "a" / "mod_01_honoka.bmarc", b"first")
+        self.file(self.models / "b" / "mod_01_honoka.bmarc", b"second")
+        self.file(self.models / "stg_0540.bmarc")
+        self.file(self.models / "mod_09_other_0540.bmarc")
+        self.file(self.motion / "mot_01_honoka_0550_SML.bmarc")
+        self.file(self.motion / "mot_09_nico_0540_MTH.bmarc")
+        status, output, _ = self.run_cli("--plan-only")
+        self.assertEqual(status, 1)
+        honoka, nico = json.loads(output)["jobs"]
+        self.assertIn("Ambiguous", honoka["reason"])
+        self.assertIn("No original mod_09_nico.bmarc", nico["reason"])
+        profile = self.file(self.root / "targets.json", json.dumps({"01_honoka": {
+            "source_rest": str(first.relative_to(self.root)),
+        }}).encode())
+        status, output, _ = self.run_cli("--profiles", str(profile), "--plan-only")
+        honoka, nico = json.loads(output)["jobs"]
+        self.assertEqual(honoka["options"]["source_rest"], str(first))
+        self.assertEqual(honoka["status"], "ready")
+        self.assertEqual(nico["status"], "needs_review")
+        self.assertEqual(status, 1)
+
+    def test_case_insensitive_collisions_and_wrong_authored_cast_do_not_dispatch(self):
+        nico = self.file(self.models / "mod_09_nico.bmarc")
+        self.file(self.models / "mod_01_honoka.bmarc")
+        # Parent names differ by case. This can be created on the test host
+        # even when the intended destination is on a different filesystem.
+        self.file(self.motion / "A" / "mot_01_honoka_0550_SML.bmarc")
+        self.file(self.motion / "a" / "mot_01_honoka_0550_SML.bmarc")
+        if len(list(self.motion.iterdir())) == 1:
+            self.skipTest("Case-only source paths cannot coexist on this host.")
+        self.file(self.motion / "mot_01_honoka_0551_SML.bmarc", b"wrong actor")
+        nico_motion = self.file(self.motion / "mot_09_nico_0540_MTH.bmarc")
+        with patch.object(retarget, "retarget_file") as called:
+            status, _, errors = self.run_cli()
+        self.assertEqual(status, 1)
+        self.assertEqual(errors.count("collides"), 2)
+        self.assertIn("same SIFAC cast", errors)
+        called.assert_called_once()
+        self.assertEqual(called.call_args.args[0], nico_motion)
+        self.assertEqual(called.call_args.kwargs["source_rest"], str(nico))
+        self.assertEqual(called.call_args.kwargs["take"], nico_motion.stem)
+
+    def test_existing_same_rest_batch_keeps_manual_model_argument(self):
+        rest = self.file(self.models / "mod_01_honoka.bmarc")
+        motion = self.file(self.motion / "mot_01_honoka_0550_SML.bmarc")
+        with patch.object(retarget, "retarget_file") as called:
+            status, _, _ = self.run_cli("--source-rest", str(rest), strict=False)
+        self.assertEqual(status, 0)
+        called.assert_called_once()
+        self.assertEqual(called.call_args.args[0], motion)
+        self.assertEqual(called.call_args.kwargs["source_rest"], rest)
+
+
+if __name__ == "__main__":
+    unittest.main()
