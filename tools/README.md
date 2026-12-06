@@ -527,6 +527,36 @@ python3 sifac_anim_to_bundle.py --template mvjubr_0.unity \
 > its place. The written clip decodes back to the source `.anim` to ~1e-7 and the
 > bundle re-loads cleanly; only in-game playback needs Unity, so test it there.
 
+### 순정 MV 곡쌍으로 립싱크 강도 보정
+
+`sifac_lip_sync.py`는 같은 곡의 SIFAC 가사 BTLB와 순정 SIFAS Unity Timeline에서
+같은 출연자의 음소 구간을 비교합니다. `--member-slots`에는 SIFAC 캐릭터 ID와
+순정 SIFAS MV의 실제 출연 위치를 넣습니다. 음원으로 확인한 시작점 차이가 있으면
+`--offset-frames`에 SIFAS에서 SIFAC을 뺀 차이를 60Hz 프레임 단위로 지정합니다.
+생략하면 두 타임라인의 음소 일치로 시작점 차이를 추정합니다.
+
+```bash
+python3 tools/sifac_lip_sync.py compare --modtools "$modtools" \
+  --lyrics "$source_lyrics" --stock-timeline "$stock_timeline" \
+  --song-id 0120 --member-slots 1:1,4:2,3:3,6:4,2:5,8:6,9:7,5:8,7:9 \
+  --output 0120-pairs.json
+
+python3 tools/sifac_lip_sync.py calibrate \
+  --pair 0120-pairs.json --pair 0020-pairs.json --output lip-profile.json
+
+python3 tools/sifac_lip_sync.py export --modtools "$modtools" \
+  --lyrics "$target_lyrics" --performer-id "$member" \
+  --audio-lead-ms "$score_lead" --duration "$audio_seconds" \
+  --profile lip-profile.json --output lip-plan.json
+```
+
+곡을 하나씩 제외해 봐도 예측이 개선되는 조건만 보정 규칙에 남깁니다. 원본 입 모양 번호를
+기준으로 학습하므로 `I`와 작은 `I`를 구분할 수 있습니다. 근거가 부족한 조건에서는
+기존 강도 1을 사용합니다. Elichika의 `prepare_sifac_solo_timeline.py`에
+`--lip-plan lip-plan.json`을 넘기면 원본의 음소 배치와 재생 타이밍을 유지하면서
+지원되는 강도를 네이티브 타임라인에 기록합니다. 비교와 내보내기에는 립싱크 계획을
+지원하는 SIFAS ModTools가 필요합니다.
+
 ### 게임에 넣기 — 설치 (`sifac_bundle_install.py`)
 
 수정한 번들을 그냥 덮어써도 게임은 안 받습니다. SIFAS는 KLab의 **Octo** 에셋
