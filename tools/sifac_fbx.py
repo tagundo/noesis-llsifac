@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import replace
+from itertools import groupby
 from typing import Dict, List, Optional, Sequence
 
 from sifac_fbx_encode import FBXNode, write_fbx
@@ -594,7 +596,7 @@ class _Builder:
 
     # -- animation --------------------------------------------------------- #
 
-    def build_animation(self, anim: Animation) -> None:
+    def build_animation(self, anim: Animation, *, translation_holds=(), rotation_holds=()) -> None:
         if not self.bone_by_name:
             return
         s = self.s
@@ -625,11 +627,11 @@ class _Builder:
                     layer_id, mid, "Lcl Translation",
                     [(f, v.x * self.scale, v.y * self.scale, v.z * self.scale)
                      for f, v in track.translation], fps,
-                    defaults=(0.0, 0.0, 0.0))
+                    defaults=(0.0, 0.0, 0.0), holds=translation_holds)
             if track.rotation:
                 eulers = _quat_track_to_euler(track.rotation)
                 self._curve_node(layer_id, mid, "Lcl Rotation", eulers, fps,
-                                 defaults=(0.0, 0.0, 0.0))
+                                 defaults=(0.0, 0.0, 0.0), holds=rotation_holds)
             if track.scale:
                 self._curve_node(
                     layer_id, mid, "Lcl Scaling",
@@ -637,7 +639,7 @@ class _Builder:
                     defaults=(1.0, 1.0, 1.0))
 
     def _curve_node(self, layer_id: int, target_id: int, prop: str,
-                    samples: Sequence, fps: float, defaults) -> None:
+                    samples: Sequence, fps: float, defaults, holds=()) -> None:
         s = self.s
         cn_id = s.new_id()
         cn = FBXNode("AnimationCurveNode")
@@ -649,13 +651,14 @@ class _Builder:
         s.add(cn, "AnimationCurveNode")
         s.oo(cn_id, layer_id)
         s.op(cn_id, target_id, prop)
+        times = [_ktime(row[0], fps) for row in samples]
+        constant_keys = [row[0] in holds for row in samples] if holds else ()
         for ch, comp in (("d|X", 1), ("d|Y", 2), ("d|Z", 3)):
-            times = [_ktime(row[0], fps) for row in samples]
             values = [row[comp] for row in samples]
-            self._curve(cn_id, ch, times, values)
+            self._curve(cn_id, ch, times, values, constant_keys=constant_keys)
 
     def _curve(self, curve_node_id: int, channel: str,
-               times: Sequence[int], values: Sequence[float]) -> None:
+               times: Sequence[int], values: Sequence[float], *, constant_keys=()) -> None:
         s = self.s
         c_id = s.new_id()
         c = FBXNode("AnimationCurve")
@@ -664,11 +667,14 @@ class _Builder:
         c.child("KeyVer", 4008)
         c.child("KeyTime").prop_i64_array(list(times))
         c.child("KeyValueFloat").prop_f32_array([float(v) for v in values])
-        # Match Blender's own export encoding for linear keys exactly so its
-        # importer parses the curve identically.
-        c.child("KeyAttrFlags").prop_i32_array([24836])
-        c.child("KeyAttrDataFloat").prop_f32_array([0.0, 0.0, 9.419963346924634e-30, 0.0])
-        c.child("KeyAttrRefCount").prop_i32_array([len(times)])
+        if constant_keys:
+            runs = [(held, sum(1 for _ in group)) for held, group in groupby(constant_keys)]
+        else:
+            runs = [(False, len(times))]
+        # FBX constant interpolation holds the current key until the next one.
+        c.child("KeyAttrFlags").prop_i32_array([0x6002 if held else 0x6104 for held, _ in runs])
+        c.child("KeyAttrDataFloat").prop_f32_array([0.0, 0.0, 9.419963346924634e-30, 0.0] * len(runs))
+        c.child("KeyAttrRefCount").prop_i32_array([count for _, count in runs])
         s.add(c, "AnimationCurve")
         s.oo(c_id, curve_node_id)
         s.op(c_id, curve_node_id, channel)
@@ -811,11 +817,14 @@ def write_camera_fbx(path, camera: CameraAnim, scale: float = 1.0,
     """Write a camera with its animated transform + field of view."""
     if up_axis == "z":
         R, R3 = _ROT_Y_TO_Z, _ROT3_Y_TO_Z
-        camera.base_pos = R.transform_point(camera.base_pos)
-        camera.base_rot = mat3_row_to_quat(_mat3mul(camera.base_rot.to_mat3(), R3))
-        camera.translation = [(f, R.transform_point(v)) for f, v in camera.translation]
-        camera.rotation = [(f, mat3_row_to_quat(_mat3mul(q.to_mat3(), R3)))
-                           for f, q in camera.rotation]
+        camera = replace(
+            camera,
+            base_pos=R.transform_point(camera.base_pos),
+            base_rot=mat3_row_to_quat(_mat3mul(camera.base_rot.to_mat3(), R3)),
+            translation=[(f, R.transform_point(v)) for f, v in camera.translation],
+            rotation=[(f, mat3_row_to_quat(_mat3mul(q.to_mat3(), R3)))
+                      for f, q in camera.rotation],
+        )
     scene = _FbxScene(up_axis=up_axis)
     s = scene
     fps = camera.fps or 60.0
@@ -855,7 +864,8 @@ def write_camera_fbx(path, camera: CameraAnim, scale: float = 1.0,
     track.translation = list(camera.translation)
     track.rotation = list(camera.rotation)
     anim.tracks.append(track)
-    builder.build_animation(anim)
+    builder.build_animation(anim, translation_holds=camera.translation_holds,
+                            rotation_holds=camera.rotation_holds)
 
     # Best-effort animated field of view on the camera node attribute.
     if camera.fov:
@@ -871,5 +881,6 @@ def write_camera_fbx(path, camera: CameraAnim, scale: float = 1.0,
                 s.oo(cn_id, obj.props[0]); break
         s.op(cn_id, cam_attr_id, "FieldOfView")
         builder._curve(cn_id, "d|X", [_ktime(f, fps) for f, _ in camera.fov],
-                       [v for _, v in camera.fov])
+                       [v for _, v in camera.fov],
+                       constant_keys=[f in camera.fov_holds for f, _ in camera.fov])
     scene.write(path)

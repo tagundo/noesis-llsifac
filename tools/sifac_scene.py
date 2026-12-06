@@ -13,7 +13,7 @@ skinning, animation and material data.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from sifac_mathutil import Mat4, Quat, Vec3
 
@@ -74,6 +74,9 @@ class SubMesh:
     bind_transform: Mat4 = field(default_factory=Mat4)
     skin: List[List[Tuple[int, float]]] = field(default_factory=list)
     morphs: List[MorphTarget] = field(default_factory=list)
+    # Optional source directions in the same bind-space frame as normals.
+    tangents: List[Vec3] = field(default_factory=list)
+    binormals: List[Vec3] = field(default_factory=list)
 
 
 @dataclass
@@ -122,6 +125,10 @@ class CameraAnim:
     translation: List[Tuple[int, Vec3]] = field(default_factory=list)
     rotation: List[Tuple[int, Quat]] = field(default_factory=list)
     fov: List[Tuple[int, float]] = field(default_factory=list)
+    # Keep these outgoing keys until the next key in the same channel.
+    translation_holds: Set[int] = field(default_factory=set)
+    rotation_holds: Set[int] = field(default_factory=set)
+    fov_holds: Set[int] = field(default_factory=set)
 
     def frame_count(self) -> int:
         return self.end_frame + 1

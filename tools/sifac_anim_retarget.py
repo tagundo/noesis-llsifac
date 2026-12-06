@@ -512,6 +512,7 @@ def _twist_curves(rot_seq, full_path, tbl, strength=1.0):
 DCC_FORMATS = ("fbx", "glb", "gltf", "bvh")
 EXPORT_FORMATS = ("anim", *DCC_FORMATS, "unity")
 UNITY_BUNDLE_SUFFIXES = {".bundle", ".unity", ".unity3d"}
+TRIM_MODES = ("front", "both", "back")
 
 
 def _quat_wxyz(xyzw):
@@ -732,13 +733,37 @@ def _output_formats(formats, bundle_template, bundle_target):
     return formats
 
 
+def _trim_frame_range(first, last, fps, song_length, mode):
+    """Return the inclusive window on the source frame grid."""
+    if first > last:
+        raise ValueError("first source frame must not follow the last frame")
+    if mode not in TRIM_MODES:
+        raise ValueError("unknown trim mode: %s (expected front, both or back)" % mode)
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("source frame rate must be positive and finite")
+    if song_length is None:
+        return first, last
+    if not math.isfinite(song_length):
+        raise ValueError("song length must be finite")
+    total = last - first
+    if song_length <= 0 or song_length >= total / fps:
+        return first, last
+    overflow = total - round(song_length * fps)
+    if mode == "front":
+        return first + overflow, last
+    if mode == "back":
+        return first, last - overflow
+    cut_front = overflow // 2
+    return first + cut_front, last - (overflow - cut_front)
+
+
 def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   prefab=None, skeleton_json=None,
                   frame_start=None, frame_end=None, step=1,
                   root_motion=True, twist_bones=True, twist_strength=1.0,
                   smooth=0, formats=("anim",), target_model=None,
                   song_length=None, verbose=True, source_rest=None, take=None,
-                  bundle_template=None, bundle_target=None):
+                  bundle_template=None, bundle_target=None, *, trim_mode="front"):
     formats = _output_formats(formats, bundle_template, bundle_target)
     out_base = os.path.splitext(str(out_anim))[0]
     if "unity" in formats:
@@ -778,23 +803,15 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     if not math.isfinite(fps) or fps <= 0 or f0 > f1 or f0 < source.start or f1 > source.stop:
         raise ValueError("Choose a frame range inside the source take.")
 
-    # Trim the FRONT to the SIFAS song length.  SIFAC clips can run longer than
-    # the song; keeping the TAIL lines the dance's finish up with the song's end,
-    # so we drop the early frames -- just advance f0 by however much overruns.
-    # times rebase to 0 on their own ((f - f0)/fps), as does the root baseline.
-    if song_length is not None and song_length > 0:
-        keep = int(round(song_length * fps))
-        src_secs = (f1 - f0) / fps if fps else 0.0
-        if (f1 - f0) > keep:
-            new_f0 = f1 - keep
-            if verbose:
-                print("[trim] source %.2fs > song %.2fs: cut %d frame(s) off the "
-                      "front (keep frames %d..%d = %.2fs)"
-                      % (src_secs, song_length, new_f0 - f0, new_f0, f1, keep / fps))
-            f0 = new_f0
-        elif verbose:
-            print("[trim] source %.2fs <= song %.2fs: no trim needed"
-                  % (src_secs, song_length))
+    start, end = f0, f1
+    f0, f1 = _trim_frame_range(start, end, fps, song_length, trim_mode)
+    trimmed = (f0, f1) != (start, end)
+    if verbose and song_length is not None and song_length > 0:
+        if trimmed:
+            print("[trim] %s: cut %d front + %d back (keep frames %d..%d = %.2fs)"
+                  % (trim_mode, f0 - start, end - f1, f0, f1, (f1 - f0) / fps))
+        else:
+            print("[trim] source %.2fs: no trim needed" % ((end - start) / fps))
 
     ob, order = build_sifas_armature(tbl)
     target_bind = {n: ob.matrix_world @ ob.data.bones[n].matrix_local for n in order}
@@ -1005,6 +1022,7 @@ def _run_bmarc_batch(args, formats):
                           root_motion=not args.no_root_motion, twist_bones=not args.no_twist_bones,
                           twist_strength=args.twist_strength, smooth=args.smooth, formats=job["formats"],
                           target_model=options.get("target_model"), song_length=args.song_length,
+                          trim_mode=args.trim_mode,
                           source_rest=options["source_rest"], take=job["take"],
                           bundle_template=options.get("bundle_template"), bundle_target=options.get("bundle_target"))
         except Exception as exc:  # Other actors can still finish the batch.
@@ -1064,11 +1082,16 @@ def main():
                          "exported and its bone-local rotations will twist a rig "
                          "with different bone axes. (.anim ignores this.)")
     ap.add_argument("--song-length", type=float, default=None, metavar="SEC",
-                    help="target SIFAS song length in seconds. If the SIFAC clip "
-                         "is longer, the FRONT is trimmed so the kept tail is "
-                         "SEC seconds (the dance's finish aligns with the song's "
-                         "end). Shorter clips are left as-is.")
+                    help="target SIFAS song length in seconds. Longer clips are "
+                         "trimmed to the nearest source frame; 0 disables trimming.")
+    ap.add_argument("--trim-mode", choices=TRIM_MODES, default="front",
+                    help="which end to cut with --song-length: front keeps the tail "
+                         "(default), both keeps the middle, back keeps the start")
     args = ap.parse_args(_argv())
+    if args.song_length is not None and not math.isfinite(args.song_length):
+        ap.error("--song-length must be finite")
+    if args.start is not None and args.end is not None and args.start > args.end:
+        ap.error("--start must not follow --end")
     formats = [f.strip().lower() for f in args.format.split(",") if f.strip()]
     if args.models_dir or args.profiles or args.plan_only or args.song_clocks:
         if not args.batch or not args.models_dir or args.source_rest or args.sifac:
@@ -1119,7 +1142,7 @@ def main():
                               twist_strength=args.twist_strength,
                               smooth=args.smooth, formats=formats,
                               target_model=args.target_model,
-                              song_length=args.song_length,
+                              song_length=args.song_length, trim_mode=args.trim_mode,
                               source_rest=source_rest, take=args.take,
                               bundle_template=args.bundle_template, bundle_target=args.bundle_target)
             except Exception as e:  # keep going through the batch
@@ -1137,7 +1160,8 @@ def main():
                   twist_strength=args.twist_strength,
                   smooth=args.smooth, formats=formats,
                   target_model=args.target_model,
-                  song_length=args.song_length, source_rest=args.source_rest, take=args.take,
+                  song_length=args.song_length, trim_mode=args.trim_mode,
+                  source_rest=args.source_rest, take=args.take,
                   bundle_template=args.bundle_template, bundle_target=args.bundle_target)
     return 0
 

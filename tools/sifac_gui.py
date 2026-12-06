@@ -25,6 +25,7 @@ is required.  Run ``python3 sifac_gui.py`` or double-click ``run_mac.command``.
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import subprocess
@@ -62,6 +63,7 @@ LANGS = [("en", "English"), ("ko", "한국어")]
 EXTRACT_PRESETS = ["all", "models", "live", "textures"]
 CONVERT_PRESETS = ["all", "models", "animations", "cameras", "textures"]
 RETARGET_INPUTS = (".bmarc", ".fbx")
+TRIM_MODES = ("front", "both", "back")
 
 STRINGS = {
     # chrome ----------------------------------------------------------------
@@ -166,6 +168,11 @@ STRINGS = {
     "rt_step": {"en": "Frame step (decimate)", "ko": "프레임 간격 (솎기)"},
     "rt_song": {"en": "Song length s (0 = no trim)",
                 "ko": "노래 길이 초 (0 = 안 자름)"},
+    "rt_trim_front": {"en": "Trim front", "ko": "앞 자르기"},
+    "rt_trim_both": {"en": "Trim both ends", "ko": "앞뒤 자르기"},
+    "rt_trim_back": {"en": "Trim back", "ko": "뒤 자르기"},
+    "rt_err_song": {"en": "Enter a finite song length in seconds, or 0 to skip trimming.",
+                    "ko": "노래 길이를 유한한 초 단위 숫자로 입력하세요. 자르지 않으려면 0을 입력하세요."},
     "rt_formats": {"en": "Export formats", "ko": "내보내기 형식"},
     "rt_target_model": {"en": "Bake onto my model FBX (fbx/glb, optional)",
                         "ko": "내 모델 FBX에 굽기 (fbx/glb, 선택)"},
@@ -365,6 +372,7 @@ class SifacGUI:
         self._refresh_combo(self.engine_combo,
                             ["engine_auto", "engine_blender", "engine_python"])
         self._refresh_combo(self.upaxis_combo, ["upaxis_y", "upaxis_z"])
+        self._refresh_combo(self.trim_combo, ["rt_trim_" + mode for mode in TRIM_MODES])
         self._refresh_bpy_status()
         if not (self._worker and self._worker.is_alive()):
             self.var_status.set(self._status_render())
@@ -656,6 +664,10 @@ class SifacGUI:
         self.var_rsong = tk.DoubleVar(value=0.0)   # 0 = off (no trim)
         ttk.Spinbox(opts, from_=0.0, to=600.0, increment=1.0, width=8,
                     textvariable=self.var_rsong).grid(row=2, column=4, sticky="w", padx=4)
+        self.trim_combo = ttk.Combobox(opts, width=15, state="readonly",
+                                       values=[self.t("rt_trim_" + mode) for mode in TRIM_MODES])
+        self.trim_combo.grid(row=2, column=5, sticky="w", padx=4)
+        self.trim_combo.current(0)
 
         self._tr(ttk.Label(opts), "rt_formats").grid(row=3, column=0, sticky="w", padx=4)
         fmtrow = ttk.Frame(opts)
@@ -1030,6 +1042,13 @@ class SifacGUI:
         if not formats:
             messagebox.showerror(self.t("err_input_title"), self.t("rt_err_fmt"))
             return
+        try:
+            song = float(self.var_rsong.get())
+        except (ValueError, tk.TclError):
+            song = float("nan")
+        if not math.isfinite(song):
+            messagebox.showerror(self.t("err_input_title"), self.t("rt_err_song"))
+            return
         # The retarget engine needs bpy. Offer the same one-click install as the
         # Convert tab, then resume automatically when it finishes.
         if not self._bpy_installed():
@@ -1062,12 +1081,8 @@ class SifacGUI:
             cmd += ["--prefab", self.var_rprefab.get().strip()]
         if self.var_rmodel.get().strip():
             cmd += ["--target-model", self.var_rmodel.get().strip()]
-        try:
-            song = float(self.var_rsong.get())
-        except Exception:
-            song = 0.0
         if song > 0:
-            cmd += ["--song-length", "%g" % song]
+            cmd += ["--song-length", str(song), "--trim-mode", TRIM_MODES[self.trim_combo.current()]]
         try:
             Path(out).mkdir(parents=True, exist_ok=True)
         except Exception:

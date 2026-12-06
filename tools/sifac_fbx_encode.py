@@ -19,8 +19,7 @@ footer (importers don't validate it, but we write the standard layout so strict
 SDK importers are happy too).
 
 :class:`FBXNode` builds the tree; :func:`write_fbx` serialises it.  The little
-:func:`parse_fbx` reader is here purely so the self-tests can round-trip what we
-wrote and prove the structure is correct without needing real FBX tooling.
+:func:`parse_fbx` reads binary FBX records for round-trip tests and camera import.
 """
 
 from __future__ import annotations
@@ -201,64 +200,113 @@ class ParsedNode:
         return [c for c in self.children if c.name == name]
 
 
-def _read_property(data: bytes, pos: int):
-    code = data[pos:pos + 1]; pos += 1
-    if code == b"Y":
-        v = struct.unpack_from("<h", data, pos)[0]; return v, pos + 2
-    if code == b"C":
-        v = struct.unpack_from("<?", data, pos)[0]; return v, pos + 1
-    if code == b"I":
-        v = struct.unpack_from("<i", data, pos)[0]; return v, pos + 4
-    if code == b"F":
-        v = struct.unpack_from("<f", data, pos)[0]; return v, pos + 4
-    if code == b"D":
-        v = struct.unpack_from("<d", data, pos)[0]; return v, pos + 8
-    if code == b"L":
-        v = struct.unpack_from("<q", data, pos)[0]; return v, pos + 8
+_SCALARS = {b"Y": "<h", b"C": "<?", b"I": "<i", b"F": "<f", b"D": "<d", b"L": "<q"}
+_ARRAYS = {b"f": "f", b"d": "d", b"i": "i", b"l": "q", b"b": "b"}
+
+
+def _read_property(data, pos, end, budget):
+    code = data[pos:pos + 1]
+    pos += 1
+    if code in _SCALARS:
+        layout = _SCALARS[code]
+        size = struct.calcsize(layout)
+        if pos + size > end:
+            raise ValueError("truncated FBX scalar property")
+        return struct.unpack_from(layout, data, pos)[0], pos + size
+
     if code in (b"S", b"R"):
-        ln = struct.unpack_from("<I", data, pos)[0]; pos += 4
-        v = data[pos:pos + ln]; pos += ln
-        return (v.decode("utf-8", "replace") if code == b"S" else v), pos
-    if code in (b"f", b"d", b"i", b"l", b"b"):
-        length, encoding, comp_len = struct.unpack_from("<III", data, pos); pos += 12
-        raw = data[pos:pos + comp_len]; pos += comp_len
+        if pos + 4 > end:
+            raise ValueError("truncated FBX string or blob length")
+        size = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if pos + size > end:
+            raise ValueError("FBX string or blob exceeds its property list")
+        raw = data[pos:pos + size]
+        return (raw.decode("utf-8", "replace") if code == b"S" else raw), pos + size
+
+    if code in _ARRAYS:
+        if pos + 12 > end:
+            raise ValueError("truncated FBX array header")
+        length, encoding, size = struct.unpack_from("<III", data, pos)
+        pos += 12
+        if pos + size > end:
+            raise ValueError("FBX array exceeds its property list")
+
+        values = array.array(_ARRAYS[code])
+        expected = length * values.itemsize
+        if budget is not None:
+            if expected > budget[0]:
+                raise ValueError("FBX array data exceeds the reader limit")
+            budget[0] -= expected
+
+        raw = data[pos:pos + size]
         if encoding == 1:
-            raw = zlib.decompress(raw)
-        tc = {b"f": "f", b"d": "d", b"i": "i", b"l": "q", b"b": "b"}[code]
-        arr = array.array(tc); arr.frombytes(raw)
-        return list(arr), pos
-    raise ValueError(f"unknown property code {code!r} at {pos}")
+            try:
+                decoder = zlib.decompressobj()
+                raw = decoder.decompress(raw, expected + 1)
+            except zlib.error as exc:
+                raise ValueError("invalid compressed FBX array") from exc
+            if not decoder.eof or decoder.unused_data:
+                raise ValueError("invalid compressed FBX array bounds")
+        elif encoding != 0:
+            raise ValueError("unknown FBX array encoding")
+        if len(raw) != expected:
+            raise ValueError("FBX array size differs from its element count")
+        values.frombytes(raw)
+        return list(values), pos + size
+
+    raise ValueError(f"unknown FBX property code {code!r} at {pos}")
 
 
-def _read_node(data: bytes, pos: int):
-    end_offset, num_props, prop_len = struct.unpack_from("<III", data, pos)
-    if end_offset == 0:
-        return None, pos + 13
-    p = pos + 12
-    name_len = data[p]; p += 1
-    name = data[p:p + name_len].decode("ascii", "replace"); p += name_len
+def _read_node(data, pos, limit, header, budget, depth):
+    if pos + header.size > limit or depth > 128:
+        raise ValueError("invalid FBX node header or nesting")
+    end, count, prop_size, name_size = header.unpack_from(data, pos)
+    pos += header.size
+    if end == 0:
+        if count or prop_size or name_size:
+            raise ValueError("invalid FBX null record")
+        return None, pos
+
+    prop_start = pos + name_size
+    prop_end = prop_start + prop_size
+    if not pos <= prop_start <= prop_end <= end <= limit or count > prop_size:
+        raise ValueError("invalid FBX node bounds")
+    name = data[pos:prop_start].decode("ascii", "replace")
+    pos = prop_start
     props = []
-    for _ in range(num_props):
-        v, p = _read_property(data, p)
-        props.append(v)
+    for _ in range(count):
+        if pos >= prop_end:
+            raise ValueError("truncated FBX property list")
+        value, pos = _read_property(data, pos, prop_end, budget)
+        props.append(value)
+    if pos != prop_end:
+        raise ValueError("FBX property list size differs from its header")
+
     children = []
-    # Nested records (if any) run until end_offset; a null record terminates.
-    while p < end_offset:
-        child, p = _read_node(data, p)
+    while pos < end:
+        child, pos = _read_node(data, pos, end, header, budget, depth + 1)
         if child is None:
+            if pos != end:
+                raise ValueError("FBX null record precedes the node end")
             break
         children.append(child)
-    return ParsedNode(name, props, children), end_offset
+    return ParsedNode(name, props, children), end
 
 
-def parse_fbx(data: bytes) -> List[ParsedNode]:
-    if data[:len(_HEADER_MAGIC)] != _HEADER_MAGIC:
-        raise ValueError("not a binary FBX")
+def parse_fbx(data: bytes, *, max_array_bytes=None) -> List[ParsedNode]:
+    """Read binary FBX records, with an optional aggregate expanded array limit."""
     pos = len(_HEADER_MAGIC) + 4
+    if len(data) < pos or data[:len(_HEADER_MAGIC)] != _HEADER_MAGIC:
+        raise ValueError("not a binary FBX")
+    version = struct.unpack_from("<I", data, len(_HEADER_MAGIC))[0]
+    if not 7000 <= version < 8000:
+        raise ValueError(f"unsupported binary FBX version {version}")
+    header = struct.Struct("<QQQB" if version >= 7500 else "<IIIB")
+    budget = [max_array_bytes] if max_array_bytes is not None else None
     roots = []
     while True:
-        node, pos = _read_node(data, pos)
+        node, pos = _read_node(data, pos, len(data), header, budget, 0)
         if node is None:
-            break
+            return roots
         roots.append(node)
-    return roots

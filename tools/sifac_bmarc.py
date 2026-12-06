@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from sifac_mathutil import (Mat4, Quat, Vec3, half_to_float)
+from sifac_native import decompress_cmp
 from sifac_reader import BinaryReader, SEEK_ABS, SEEK_REL
 from sifac_scene import (AnimTrack, Animation, Bone, CameraAnim, Material,
                          Model, MorphTarget, SubMesh)
@@ -82,20 +83,27 @@ def _deinterleave(buf: bytes, offset: int, width: int, stride: int) -> bytes:
 
 
 def _inflate_if_needed(data: bytes) -> bytes:
-    """Inner ``cmp\\0`` / zlib decompression used by archive members."""
-    if data[:4] == b"cmp\x00" or data[:3] == b"cmp":
-        cs = BinaryReader(data)
-        cs.readMagic(4)                 # "cmp"
-        ctype = cs.readMagic(4)         # "zlib"
-        zsize = cs.readUInt()
-        size = cs.readUInt()
-        blob = cs.read(zsize)
-        if ctype == "zlib":
-            try:
-                return zlib.decompress(blob)
-            except zlib.error:
-                return zlib.decompressobj().decompress(blob, size)
-    return data
+    """Decode an ARC member's optional ``cmp\\0`` wrapper."""
+    if not data.startswith(b"cmp\x00"):
+        return data
+    if len(data) < 16:
+        raise ValueError("truncated cmp header")
+    codec = data[4:8].lower()
+    packed_size, size = struct.unpack_from("<II", data, 8)
+    if packed_size > len(data) - 16:
+        raise ValueError("truncated cmp payload")
+    if codec == b"zlib":
+        blob = data[16:16 + packed_size]
+        decoded = zlib.decompressobj().decompress(blob, size + 1)
+    elif codec == b"lzma":
+        # Raw LZMA1 may omit an end marker. The native extractor stops at
+        # the declared output size, as does the QuickBMS script.
+        decoded = decompress_cmp(data)
+    else:
+        raise ValueError(f"unknown cmp algorithm {codec!r}")
+    if len(decoded) != size:
+        raise ValueError(f"cmp decoded {len(decoded)} bytes, expected {size}")
+    return decoded
 
 
 # --------------------------------------------------------------------------- #
@@ -726,6 +734,15 @@ class _Arc:
                 uv2_off = off; off += 0x08
             elif mesh.uv_flag & 0x40:
                 uv2_off = off; uv2_half = True; off += 0x04
+        tangent_format = None
+        if mesh.tb_flag & 0x04:
+            tangent_format, binormal_off = "<3f", off + 12
+        elif mesh.tb_flag & 0x08:
+            tangent_format, binormal_off = "<3e", off + 8
+        if tangent_format is not None:
+            end = binormal_off + struct.calcsize(tangent_format)
+            if end > stride or (n - 1) * stride + end > len(vbuf):
+                tangent_format = None
 
         material_name = self.materials[mat_idx].name \
             if 0 <= mat_idx < len(self.materials) else ""
@@ -766,6 +783,11 @@ class _Arc:
             # Bake into bind-pose world space (robust for Blender's importer).
             sub.positions.append(pre.transform_point(p))
             sub.normals.append(pre.transform_vector(nrm).normalized())
+            if tangent_format is not None:
+                tangent = Vec3(*struct.unpack_from(tangent_format, vbuf, base + off))
+                binormal = Vec3(*struct.unpack_from(tangent_format, vbuf, base + binormal_off))
+                sub.tangents.append(pre.transform_vector(tangent).normalized())
+                sub.binormals.append(pre.transform_vector(binormal).normalized())
 
             r, g, b, al = struct.unpack_from("<4B", vbuf, base + col_off)
             sub.colors.append((r, g, b, al))
@@ -856,28 +878,27 @@ def _read_bscm(bs: BinaryReader, name: str) -> CameraAnim:
         return cam
     bs.seek(tran_off, SEEK_ABS)
     for _ in range(tran_count):
-        if bs.remaining() < 20:           # idx + pad + 3 floats
+        if bs.remaining() < 20:           # index, interpolation, 3 floats
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.translation_holds.add(idx)
         cam.translation.append((idx, Vec3(bs.readFloat(), bs.readFloat(), bs.readFloat())))
     bs.seek(rot_off, SEEK_ABS)
     for _ in range(rot_count):
-        if bs.remaining() < 24:           # idx + pad + 4 floats
+        if bs.remaining() < 24:           # index, interpolation, quaternion
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.rotation_holds.add(idx)
         q = Quat(bs.readFloat(), bs.readFloat(), bs.readFloat(), bs.readFloat())
         cam.rotation.append((idx, q))
     bs.seek(fov_off, SEEK_ABS)
     for _ in range(fov_count):
-        if bs.remaining() < 12:           # idx + pad + fov
+        if bs.remaining() < 12:           # index, interpolation, scalar FOV
             break
-        idx = bs.readUInt(); bs.readUInt()
+        idx, interpolation = bs.readUInt(), bs.readUInt()
+        if interpolation == 2:
+            cam.fov_holds.add(idx)
         cam.fov.append((idx, bs.readFloat()))
-        # Two trailing tangent/padding floats follow each key, but the final
-        # key omits them in some files — read only what is actually there so we
-        # don't run 4 bytes off the end of the buffer.
-        for _ in range(2):
-            if bs.remaining() < 4:
-                break
-            bs.readFloat()
     return cam

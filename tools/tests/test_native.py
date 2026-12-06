@@ -81,9 +81,9 @@ def test_arc_extract():
     names = [e.name for e in N.parse_arc(arc)]
     assert names == ["chara01.bmarc", "chara01_face.btx", "mot_live01.bmarc",
                      "3.dat", "already.btx"], names
-    td = Path(tempfile.mkdtemp())
-    written = N.extract_arc(arc, td, subfolder="myarc")
-    got = {p.name: p.read_bytes() for p in written}
+    with tempfile.TemporaryDirectory() as temp:
+        written = N.extract_arc(arc, Path(temp), subfolder="myarc")
+        got = {p.name: p.read_bytes() for p in written}
     for (_t, _nm, c), e in zip(files, N.parse_arc(arc)):
         assert got[e.name] == c, e.name
     print("[ok] ARC names + extensions + bytes")
@@ -92,9 +92,9 @@ def test_arc_extract():
 def test_preset_filter():
     files = [("mdl", "m", b"a"), ("tex", "t", b"b"), ("mot", "mot_x", b"c")]
     arc = build_arc(files)
-    td = Path(tempfile.mkdtemp())
-    written = N.extract_arc(arc, td, name_filter=N.preset_predicate("models"))
-    names = sorted(p.name for p in written)
+    with tempfile.TemporaryDirectory() as temp:
+        written = N.extract_arc(arc, Path(temp), name_filter=N.preset_predicate("models"))
+        names = sorted(p.name for p in written)
     assert names == ["m.bmarc", "t.btx"], names   # motion excluded
     print("[ok] models preset excludes motions")
 
