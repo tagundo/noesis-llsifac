@@ -232,7 +232,8 @@ class _Arc:
         elif ftype == "BMA":
             self._read_bma(BinaryReader(data), name)
         elif ftype == "morph":
-            self._read_bmt(BinaryReader(data, 0x0C))
+            # BMT member offsets and alignment start at the nested ARC.
+            self._read_bmt(BinaryReader(data[0x0C:]))
         elif ftype == "tex":
             self._read_embedded_tex(data)
 

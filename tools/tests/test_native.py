@@ -106,9 +106,29 @@ def test_cmp_arc_chain():
     print("[ok] cmp->ARC chain")
 
 
+def test_nested_bmt_archive():
+    from sifac_bmarc import ParsedArchive, _Arc
+    from sifac_reader import BinaryReader
+
+    position = struct.pack("<4e", 0.125, 0.25, 0.5, 0.0)
+    normal = struct.pack("<4e", -0.125, -0.25, -0.5, 0.0)
+    texture = bytearray(0x20)
+    texture[:4] = b"BTX\x00"
+    struct.pack_into("<HH", texture, 0x08, 2, 1)
+    texture[0x10] = 0x1B
+    struct.pack_into("<I", texture, 0x18, len(texture))
+    texture.extend(position + normal)
+    bmt = b"BMT\x00" + bytes(8) + build_arc([("tex", "pose", texture)])
+    archive = _Arc("model", ParsedArchive(name="model"))
+    archive.read(BinaryReader(build_arc([("BMT", "model", bmt)])))
+    assert archive.morph_list == [[position, normal]]
+    print("[ok] BMT texture offsets relative to nested ARC")
+
+
 if __name__ == "__main__":
     test_cmp_roundtrip()
     test_arc_extract()
     test_preset_filter()
     test_cmp_arc_chain()
+    test_nested_bmt_archive()
     print("\nALL NATIVE TESTS PASSED ✓")

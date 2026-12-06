@@ -37,11 +37,11 @@ class _Stock(NamedTuple):
     weight: float
 
 
-def _source_tracks(raw, members):
+def _source_tracks(raw, member_lanes):
     from webtools.core.sifac_stage_timeline import read_timeline
 
     tracks = {}
-    wanted = {1, *(member + 1 for member in members)}
+    wanted = {1, *member_lanes.values()}
     for track in read_timeline(raw):
         lane = track["id"]
         if track["kind"] != 15 or lane not in wanted:
@@ -64,8 +64,8 @@ def _source_tracks(raw, members):
                 cues.append(_Source(event["index"], lane, start, end, shape))
         tracks[lane] = cues
     result = {}
-    for member in members:
-        personal = tracks.get(member + 1, [])
+    for member, lane in member_lanes.items():
+        personal = tracks.get(lane, [])
         common = [cue for cue in tracks.get(1, ())
                   if not any(own.start < cue.stop and cue.start < own.stop for own in personal)]
         result[member] = sorted(personal + common, key=lambda cue: (cue.start, cue.event))
@@ -207,7 +207,7 @@ def _match(source, stock, lag, member, slot):
 
 
 def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int, int], *,
-                  song_id: str, offset_frames: int | None = None) -> dict:
+                  song_id: str, offset_frames: int | None = None, lyrics_lanes: dict[int, int] | None = None) -> dict:
     """Pair stock assets using source-member-ID to 1-based SIFAS Original slot mapping."""
     if not (isinstance(song_id, str) and re.fullmatch(r"[0-9]{4}", song_id)
             and isinstance(member_slots, dict) and member_slots
@@ -215,7 +215,12 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
                     for member, slot in member_slots.items()) and len(set(member_slots.values())) == len(member_slots)
             and (offset_frames is None or type(offset_frames) is int)):
         raise ValueError("Provide a four-digit SIFAC song ID, a unique member-to-slot mapping, and an optional integer offset.")
-    source = _source_tracks(lyrics_raw, member_slots)
+    member_lanes = {member: member + 1 for member in member_slots} if lyrics_lanes is None else lyrics_lanes
+    if (not isinstance(member_lanes, dict) or member_lanes.keys() != member_slots.keys()
+            or any(type(lane) is not int or not 2 <= lane <= 100 for lane in member_lanes.values())
+            or len(set(member_lanes.values())) != len(member_lanes)):
+        raise ValueError("Provide a unique personal lyrics lane for each selected SIFAC member.")
+    source = _source_tracks(lyrics_raw, member_lanes)
     stock, duration = _stock_tracks(timeline_raw, member_slots)
     source_end = max((c.stop for cues in source.values() for c in cues), default=0)
     stock_end = ceil(max((c.stop for cues in stock.values() for c in cues), default=0))
@@ -227,7 +232,7 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
     if not pairs:
         raise ValueError("No same-vowel stock clips met the overlap criteria.")
     return {"song_id": song_id, "pairs": pairs, "source_sha256": sha256(lyrics_raw).hexdigest(),
-            "stock_sha256": sha256(timeline_raw).hexdigest(), "member_slots": member_slots,
+            "stock_sha256": sha256(timeline_raw).hexdigest(), "member_slots": member_slots, "lyrics_lanes": member_lanes,
             "offset_frames": offset, "alignment": clock, "source_end_seconds": source_end / FPS,
             "stock_timeline_seconds": duration, "source_cues": sum(map(len, source.values())),
             "caveats": ["Cue-domain scores do not measure waveform alignment.",

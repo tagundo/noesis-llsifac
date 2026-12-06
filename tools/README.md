@@ -535,6 +535,11 @@ python3 sifac_anim_to_bundle.py --template mvjubr_0.unity \
 `--offset-frames`에 SIFAS에서 SIFAC을 뺀 차이를 60Hz 프레임 단위로 지정합니다.
 생략하면 두 타임라인의 음소 일치로 시작점 차이를 추정합니다.
 
+출연자 ID와 개인 가사 트랙 번호가 따로 지정된 곡은 `compare --lyric-lanes`와
+`export --lyric-lane`으로 확인한 가사 트랙 번호를 지정합니다. 예를 들어 원본 출연자
+ID 11이 가사 트랙 2를 쓰면 비교에 `--lyric-lanes 11:2`, 내보내기에
+`--performer-id 11 --lyric-lane 2`를 사용합니다.
+
 ```bash
 python3 tools/sifac_lip_sync.py compare --modtools "$modtools" \
   --lyrics "$source_lyrics" --stock-timeline "$stock_timeline" \
@@ -552,9 +557,28 @@ python3 tools/sifac_lip_sync.py export --modtools "$modtools" \
 
 곡을 하나씩 제외해 봐도 예측이 개선되는 조건만 보정 규칙에 남깁니다. 원본 입 모양 번호를
 기준으로 학습하므로 `I`와 작은 `I`를 구분할 수 있습니다. 근거가 부족한 조건에서는
-기존 강도 1을 사용합니다. Elichika의 `prepare_sifac_solo_timeline.py`에
+기존 강도 1을 사용합니다. 같은 곡과 같은 출연자의 순정 비교 결과가 있으면
+`export --reference 0120-pairs.json`으로 매칭된 음소의 개별 강도를 가져올 수 있습니다.
+`--stock-fades`를 함께 지정하면 각 음소의 양쪽에 최대 0.10초의 완만한 전환을 넣습니다.
+짧은 음소의 각 전환은 해당 구간 길이의 절반으로 제한합니다.
+
+SIFAS 대상 얼굴에 작은 `I` 전용 포즈가 없으면 원본 SIFAC 얼굴의 열린 정도를 재서
+기본 `I` 포즈에 반영할 수 있습니다. 원본 얼굴 메시에서 위·아래 입술 중앙 정점의
+번호를 확인한 뒤 `sifac_lip_geometry.py`로 측정합니다. 예를 들어 검증한 니코 얼굴은
+`Nico_face` 메시의 위 679번과 아래 1820번을 사용합니다.
+
+```bash
+python3 tools/sifac_lip_geometry.py "$source_head_bmarc" --performer 9 \
+  --mesh Nico_face --upper-vertex 679 --lower-vertex 1820 --output nico-mouth.json
+```
+
+`export --small-i-geometry nico-mouth.json`을 지정하면 작은 `I`의 중앙 입술 간격이
+원본의 상대 비율에 가깝도록 기본 `I` 강도를 조정합니다. 같은 곡에서 이미 대응되는
+순정 강도가 있으면 그 값을 사용합니다.
+
+Elichika의 `prepare_sifac_solo_timeline.py`에
 `--lip-plan lip-plan.json`을 넘기면 원본의 음소 배치와 재생 타이밍을 유지하면서
-지원되는 강도를 네이티브 타임라인에 기록합니다. 비교와 내보내기에는 립싱크 계획을
+선택한 강도와 전환을 네이티브 타임라인에 기록합니다. 비교와 내보내기에는 립싱크 계획을
 지원하는 SIFAS ModTools가 필요합니다.
 
 ### 게임에 넣기 — 설치 (`sifac_bundle_install.py`)
