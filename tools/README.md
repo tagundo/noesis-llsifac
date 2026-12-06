@@ -575,7 +575,13 @@ python3 sifac_anim_to_bundle.py --template mvjubr_0.unity \
 출연자 ID와 개인 가사 트랙 번호가 따로 지정된 곡은 `compare --lyric-lanes`와
 `export --lyric-lane`으로 확인한 가사 트랙 번호를 지정합니다. 예를 들어 원본 출연자
 ID 11이 가사 트랙 2를 쓰면 비교에 `--lyric-lanes 11:2`, 내보내기에
-`--performer-id 11 --lyric-lane 2`를 사용합니다.
+`--performer-id 11 --lyric-lane 2`를 사용합니다. 비교에 지정한 개인 트랙이 원본에
+없으면 해당 트랙 번호를 확인할 수 있도록 오류를 표시합니다.
+
+비교 결과의 `member_coverage`에는 출연자별 원본 큐 수, 대응한 큐 수, 시간 차이를
+고려해 가져올 수 있는 강도 수가 표시됩니다. 공통 트랙과 개인 트랙을 따로 집계합니다.
+개인 트랙에서 선택한 다른 출연자가 같은 입 모양을 큐 길이의 절반 이상 함께 쓰면
+동시 발음으로 집계합니다. 같은 곡에서도 두 게임의 개인 파트 배정은 다를 수 있습니다.
 
 ```bash
 python3 tools/sifac_lip_sync.py compare --modtools "$modtools" \

@@ -20,6 +20,7 @@ _POSE = (0, 1, 2, 2, 3, 4, 5, 6)  # SIFAC I-small shares the stock SIFAS I pose.
 _NAMED = dict(zip("aiueonm", (1, 2, 3, 4, 5, 6, 6)))
 _BINDING = re.compile(r"/EntryPoint/Live/Members/Member([1-9][0-9]*)\Z")
 _SOURCE_PAYLOAD = Struct("<Ii")
+_CUE_GROUPS = ("common", "coincident_personal", "exclusive_personal")
 
 
 class _Source(NamedTuple):
@@ -68,9 +69,13 @@ def _source_tracks(raw, member_lanes):
             if end > start:
                 cues.append(_Source(event["index"], lane, start, end, shape))
         tracks[lane] = cues
+    absent = sorted(set(member_lanes.values()) - tracks.keys())
+    if absent:
+        names = ", ".join(map(str, absent))
+        raise ValueError(f"SIFAC personal lyrics lanes {names} are absent. Specify the original lanes with --lyric-lanes.")
     result = {}
     for member, lane in member_lanes.items():
-        personal = tracks.get(lane, [])
+        personal = tracks[lane]
         common = [cue for cue in tracks.get(1, ())
                   if not any(own.start < cue.stop and cue.start < own.stop for own in personal)]
         result[member] = sorted(personal + common, key=lambda cue: (cue.start, cue.event))
@@ -271,6 +276,33 @@ def _mark_stable_weights(pairs, source, stock, offset, validation_offset, member
         row["reference_weight_stable"] = (row["source_lane"], row["source_event"]) in weights
 
 
+def _cue_group(cue, other_lanes):
+    if cue.lane == 1:
+        return "common"
+    for lane in other_lanes:
+        for other in lane:
+            if other.start >= cue.stop:
+                break
+            overlap = min(cue.stop, other.stop) - max(cue.start, other.start)
+            if _POSE[other.shape] == _POSE[cue.shape] and 2 * overlap >= cue.stop - cue.start:
+                return "coincident_personal"
+    return "exclusive_personal"
+
+
+def _member_coverage(source, member, matches):
+    other_lanes = [cues for other, cues in source.items() if other != member]
+    groups = {name: {"source_cues": 0, "matched_cues": 0, "stable_reference_weights": 0} for name in _CUE_GROUPS}
+    lookup = {(row["source_lane"], row["source_event"]): row for row in matches}
+    for cue in source[member]:
+        summary = groups[_cue_group(cue, other_lanes)]
+        summary["source_cues"] += 1
+        row = lookup.get((cue.lane, cue.event))
+        if row is not None:
+            summary["matched_cues"] += 1
+            summary["stable_reference_weights"] += row.get("reference_weight_stable", True)
+    return groups
+
+
 def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int, int], *,
                   song_id: str, offset_frames: int | None = None, lyrics_lanes: dict[int, int] | None = None) -> dict:
     """Pair stock assets using source-member-ID to 1-based SIFAS Original slot mapping."""
@@ -299,19 +331,21 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
             offset, clock = _extended_clock(grids, source_end)
         except _WeakCueClock as extended_error:
             raise ValueError(f"{short_error} {extended_error} Supply an independently measured offset if available.") from extended_error
-    pairs = []
+    pairs, coverage = [], {}
     for member, slot in sorted(member_slots.items()):
         matches = _match(source[member], stock[member], offset, member, slot)
         if "validation_offset_frames" in clock:
             _mark_stable_weights(matches, source[member], stock[member], offset, clock["validation_offset_frames"], member, slot)
         pairs.extend(matches)
+        coverage[member] = {"sifas_slot": slot, **_member_coverage(source, member, matches)}
     if not pairs:
         raise ValueError("No same-vowel stock clips met the overlap criteria.")
     return {"song_id": song_id, "pairs": pairs, "source_sha256": sha256(lyrics_raw).hexdigest(),
             "stock_sha256": sha256(timeline_raw).hexdigest(), "member_slots": member_slots, "lyrics_lanes": member_lanes,
             "offset_frames": offset, "alignment": clock, "source_end_seconds": source_end / FPS,
-            "stock_timeline_seconds": duration, "source_cues": sum(map(len, source.values())),
+            "stock_timeline_seconds": duration, "source_cues": sum(map(len, source.values())), "member_coverage": coverage,
             "caveats": ["Cue-domain scores do not measure waveform alignment.",
                         "Pairs require the same vowel, 50 percent source coverage and temporal IoU of at least .25.",
                         "Stock weights are authored clip values before native timing, blending, and per-head scaling.",
-                        "Multiple performers may share the same original common source cue."]}
+                        "Multiple performers may share the same original common source cue.",
+                        "Personal coincidences share a vowel and at least half the cue's time with another selected source actor."]}

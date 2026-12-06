@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sifac_lip_calibration as calibration
-from sifac_lip_pairs import _Source, _Stock, _WeakCueClock, _clock, _extended_clock, _mark_stable_weights, _match
+from sifac_lip_pairs import _Source, _Stock, _WeakCueClock, _clock, _extended_clock, _mark_stable_weights, _match, _member_coverage
 from sifac_lip_sync import _reference_weights
 
 
@@ -138,6 +138,19 @@ class LipClockTests(unittest.TestCase):
             _reference_weights(comparison, raw, 1, None)
         with self.assertRaises(ValueError):
             calibration.fit_profile([comparison, song("0020", (1, 8, .8, 8))])
+
+    def test_reports_shared_and_individual_support_for_the_declared_cast(self):
+        source = {
+            11: [_Source(0, 1, 0, 12, 1), _Source(0, 2, 12, 24, 3), _Source(1, 2, 24, 36, 6)],
+            12: [_Source(0, 1, 0, 12, 1), _Source(1, 3, 18, 24, 2), _Source(2, 3, 32, 38, 6)],
+        }
+        matches = [{"source_lane": 1, "source_event": 0},
+                   {"source_lane": 2, "source_event": 0, "reference_weight_stable": False}]
+        self.assertEqual(_member_coverage(source, 11, matches), {
+            "common": {"source_cues": 1, "matched_cues": 1, "stable_reference_weights": 1},
+            "coincident_personal": {"source_cues": 1, "matched_cues": 1, "stable_reference_weights": 0},
+            "exclusive_personal": {"source_cues": 1, "matched_cues": 0, "stable_reference_weights": 0},
+        })
 
 
 if __name__ == "__main__":
