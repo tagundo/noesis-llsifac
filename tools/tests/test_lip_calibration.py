@@ -1,13 +1,17 @@
 """Synthetic tests for evidence gates and native lip weight dispatch."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
+import random
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sifac_lip_calibration as calibration
+from sifac_lip_pairs import _Source, _Stock, _WeakCueClock, _clock, _extended_clock, _mark_stable_weights, _match
+from sifac_lip_sync import _reference_weights
 
 
 def song(song_id, *rows):
@@ -61,6 +65,15 @@ class LipCalibrationTests(unittest.TestCase):
         ])
         self.assertIn("weight", calibration.validate_profile(profile)[6])
 
+    def test_excludes_stock_weights_that_depend_on_a_wide_clock_peak(self):
+        first = song("0000", (6, 8, .8, 8), (6, 8, 1, 10))
+        second = song("0001", (6, 8, .82, 8))
+        for row in first["pairs"][8:]:
+            row["reference_weight_stable"] = False
+        profile = calibration.fit_profile([first, second])
+        self.assertAlmostEqual(calibration.apply_weight(profile, 6, 8), .81)
+        self.assertEqual(profile["evaluations"][5]["clips_by_song"], {"0000": 8, "0001": 8})
+
     def test_requires_two_well_formed_distinct_match_sets(self):
         good = song("0001", (6, 8, .8, 8))
         for documents in (None, [good], [good, good], [good, song("0002", (True, 8, .8, 8))],
@@ -78,6 +91,53 @@ class LipCalibrationTests(unittest.TestCase):
                         {**saved, "rules": [{"shape": 6, "weight": float("inf")}]}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 calibration.apply_weight(invalid, 6, 8)
+
+
+class LipClockTests(unittest.TestCase):
+    @staticmethod
+    def clocks(lags):
+        randomizer = random.Random(29)
+        region_size = 1500
+        source = bytearray()
+        for _ in range(6):
+            region = bytes(randomizer.randrange(7) for _ in range(108))
+            source.extend(b"\0" * 200 + b"".join(bytes([value]) * 10 for value in region) + b"\0" * 220)
+        stock = bytearray(len(source) + 900)
+        for region, lag in enumerate(lags):
+            start = region * region_size + 200
+            stop = start + 1080
+            stock[start + lag : stop + lag] = source[start:stop]
+        return [(source, stock)], len(source)
+
+    def test_extends_the_clock_only_when_separate_song_regions_agree(self):
+        grids, length = self.clocks([315] * 6)
+        with self.assertRaises(_WeakCueClock):
+            _clock(grids, length, None)
+        offset, trace = _extended_clock(grids, length)
+        self.assertEqual((offset, trace["validation_offset_frames"]), (315, 315))
+        self.assertEqual(len(trace["windows"]), 6)
+
+    def test_extended_clock_refuses_one_shift_for_different_edits(self):
+        for lags in ([315, 555] * 3, [315, 315, 315, 675, 315, 315]):
+            with self.subTest(lags=lags), self.assertRaises(_WeakCueClock):
+                _extended_clock(*self.clocks(lags))
+
+    def test_extended_reference_leaves_out_weights_sensitive_to_offset(self):
+        source = [_Source(3, 2, 10, 22, 1), _Source(4, 2, 50, 62, 1)]
+        stock = [_Stock("stable", 10., 22., 1, .8), _Stock("first", 46., 58., 1, .6),
+                 _Stock("second", 55., 67., 1, .4)]
+        pairs = _match(source, stock, 0, 1, 1)
+        _mark_stable_weights(pairs, source, stock, 0, 0, 1, 1)
+        self.assertEqual([row["reference_weight_stable"] for row in pairs], [True, False])
+        raw = b"same original lyrics"
+        comparison = {"song_id": "0010", "member_slots": {"1": 1}, "source_sha256": sha256(raw).hexdigest(),
+                      "alignment": {"method": "cue-domain-extended"}, "pairs": pairs}
+        self.assertEqual(_reference_weights(comparison, raw, 1, None), ("0010", {(1, 10, 12): .8}))
+        pairs[1].pop("reference_weight_stable")
+        with self.assertRaises(ValueError):
+            _reference_weights(comparison, raw, 1, None)
+        with self.assertRaises(ValueError):
+            calibration.fit_profile([comparison, song("0020", (1, 8, .8, 8))])
 
 
 if __name__ == "__main__":

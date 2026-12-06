@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 FPS = 60
 _SEARCH = 270
+_EXTENDED_SEARCH = 900
 _STEP = 3
 _MAX_FRAMES = FPS * 3600
 _POSE = (0, 1, 2, 2, 3, 4, 5, 6)  # SIFAC I-small shares the stock SIFAS I pose.
@@ -35,6 +36,10 @@ class _Stock(NamedTuple):
     stop: float
     index: int
     weight: float
+
+
+class _WeakCueClock(ValueError):
+    """The first clock search did not have enough support for weight transfer."""
 
 
 def _source_tracks(raw, member_lanes):
@@ -134,6 +139,10 @@ def _score(grids, start, end, lag, step):
             if a and b:
                 both += 1
                 matched += a == b
+    return _clock_score(lag, matched, both, either)
+
+
+def _clock_score(lag, matched, both, either):
     return {"offset_frames": lag, "same_vowel": matched, "both_active": both, "either_active": either,
             "same_per_both": matched / both if both else None,
             "same_per_either": matched / either if either else 0.}
@@ -157,18 +166,62 @@ def _clock(grids, end, offset):
         best = trace["windows"][0]["best"]
         offset = best["offset_frames"]
         if abs(offset) == _SEARCH:
-            raise ValueError("Cue alignment reaches the search boundary. Supply an independently measured offset.")
+            raise _WeakCueClock("Cue alignment reaches the short search boundary.")
         # Adjacent lattice points define the same peak. Compare against genuinely different lags.
         distant = max(row["same_per_either"] for row in full_scores if abs(row["offset_frames"] - offset) >= 12)
         if (best["same_per_both"] or 0.) < .5 or best["same_per_either"] - distant < .02:
-            raise ValueError("Stock lip cues do not form a distinct clock alignment. Supply a measured offset.")
+            raise _WeakCueClock("Stock lip cues do not form a distinct clock in the short search.")
     for (start, stop), window in zip(ranges, trace["windows"]):
         window["selected"] = _score(grids, start, stop, offset, step)
     if trace["method"] == "cue-domain":
         supported = sum(window["selected"]["same_vowel"] >= 24 for window in trace["windows"][1:])
         if supported < 2:
-            raise ValueError("Estimated stock lip alignment needs matching vowels in two timeline regions.")
+            raise _WeakCueClock("The stock lip clock needs matching vowels in multiple timeline regions.")
     return offset, trace
+
+
+def _distinct_peak(scores):
+    best = max(scores, key=lambda row: (row["same_per_either"], -abs(row["offset_frames"])))
+    remote_score = max(row["same_per_either"] for row in scores if abs(row["offset_frames"] - best["offset_frames"]) >= 12)
+    return best, best["same_per_either"] - remote_score
+
+
+def _has_window_support(score):
+    return score["same_vowel"] >= 24 and (score["same_per_both"] or 0.) >= .5
+
+
+def _extended_clock(grids, end):
+    """Search farther only if alternating portions corroborate one shared clock."""
+    lags = range(-_EXTENDED_SEARCH, _EXTENDED_SEARCH + 1, _STEP)
+    step = max(_STEP, ceil(end * len(grids) / 30_000))
+    regions = [(end * i // 6, end * (i + 1) // 6) for i in range(6)]
+    scores = [{lag: _score(grids, start, stop, lag, step) for lag in lags} for start, stop in regions]
+    partitions = (scores[::2], scores[1::2])
+    peaks = []
+    for partition in partitions:
+        combined = []
+        for lag in lags:
+            counts = [sum(window[lag][key] for window in partition) for key in ("same_vowel", "both_active", "either_active")]
+            combined.append(_clock_score(lag, *counts))
+        best, margin = _distinct_peak(combined)
+        if abs(best["offset_frames"]) == _EXTENDED_SEARCH or margin < .02:
+            raise _WeakCueClock("An extended clock does not have a distinct interior peak in both portions.")
+        peaks.append({"peak": best, "distant_peak_margin": margin})
+    offset, validation_offset = (row["peak"]["offset_frames"] for row in peaks)
+    if abs(offset - validation_offset) > 6:
+        raise _WeakCueClock("The two portions disagree on the extended lip clock.")
+    if any(sum(_has_window_support(window[offset]) for window in partition) < 2 for partition in partitions):
+        raise _WeakCueClock("The extended clock needs supported vowels in two regions of each portion.")
+    windows = []
+    for region, window in zip(regions, scores):
+        best, margin = _distinct_peak(window.values())
+        selected = window[offset]
+        if (abs(best["offset_frames"] - offset) > 12 and margin >= .02 and _has_window_support(best)
+                and best["same_per_either"] - selected["same_per_either"] > .04):
+            raise _WeakCueClock("One section favors another clock. Check for a different edit or vocal assignment.")
+        windows.append({"source_frames": list(region), "best": best, "zero": window[0], "selected": selected})
+    return offset, {"method": "cue-domain-extended", "sample_every_frames": step, "windows": windows,
+                    "search_max_frames": _EXTENDED_SEARCH, "portions": peaks, "validation_offset_frames": validation_offset}
 
 
 def _match(source, stock, lag, member, slot):
@@ -206,6 +259,18 @@ def _match(source, stock, lag, member, slot):
     return sorted(pairs, key=lambda cue: (cue["source_start_frames"], cue["source_event"]))
 
 
+def _mark_stable_weights(pairs, source, stock, offset, validation_offset, member, slot):
+    weights = {(row["source_lane"], row["source_event"]): row["weight"] for row in pairs}
+    # Check around both three-frame lattice peaks. Agreement on the weight is sufficient when two clips carry it.
+    for lag in range(min(offset, validation_offset) - 2, max(offset, validation_offset) + 3):
+        if lag != offset:
+            other = {(row["source_lane"], row["source_event"]): row["weight"]
+                     for row in _match(source, stock, lag, member, slot)}
+            weights = {key: value for key, value in weights.items() if other.get(key) == value}
+    for row in pairs:
+        row["reference_weight_stable"] = (row["source_lane"], row["source_event"]) in weights
+
+
 def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int, int], *,
                   song_id: str, offset_frames: int | None = None, lyrics_lanes: dict[int, int] | None = None) -> dict:
     """Pair stock assets using source-member-ID to 1-based SIFAS Original slot mapping."""
@@ -226,9 +291,20 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
     stock_end = ceil(max((c.stop for cues in stock.values() for c in cues), default=0))
     if not source_end or not stock_end:
         raise ValueError("Both stock inputs must contain selected lip cues.")
-    offset, clock = _clock(_grids(source, stock, source_end, stock_end), source_end, offset_frames)
-    pairs = [row for member, slot in sorted(member_slots.items())
-             for row in _match(source[member], stock[member], offset, member, slot)]
+    grids = _grids(source, stock, source_end, stock_end)
+    try:
+        offset, clock = _clock(grids, source_end, offset_frames)
+    except _WeakCueClock as short_error:
+        try:
+            offset, clock = _extended_clock(grids, source_end)
+        except _WeakCueClock as extended_error:
+            raise ValueError(f"{short_error} {extended_error} Supply an independently measured offset if available.") from extended_error
+    pairs = []
+    for member, slot in sorted(member_slots.items()):
+        matches = _match(source[member], stock[member], offset, member, slot)
+        if "validation_offset_frames" in clock:
+            _mark_stable_weights(matches, source[member], stock[member], offset, clock["validation_offset_frames"], member, slot)
+        pairs.extend(matches)
     if not pairs:
         raise ValueError("No same-vowel stock clips met the overlap criteria.")
     return {"song_id": song_id, "pairs": pairs, "source_sha256": sha256(lyrics_raw).hexdigest(),

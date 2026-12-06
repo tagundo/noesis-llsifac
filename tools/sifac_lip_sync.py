@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import sys
 
-from sifac_lip_calibration import apply_weight, fit_profile, validate_profile
+from sifac_lip_calibration import apply_weight, fit_profile, reference_weight_is_stable, validate_profile
 
 
 PLAN_SCHEMA = "sifac-lip-plan/1"
@@ -86,7 +86,8 @@ def _reference_weights(document, lyrics_raw, performer_id, lyric_lane):
         if (any(type(value) is not int for value in cue) or cue in weights or type(weight) not in (int, float)
                 or not math.isfinite(weight) or not 0 <= weight <= 1):
             raise ValueError("The stock comparison has a duplicate cue or invalid measured weight.")
-        weights[cue] = weight
+        weights[cue] = weight if reference_weight_is_stable(document, row) else None
+    weights = {cue: weight for cue, weight in weights.items() if weight is not None}
     if not weights:
         raise ValueError("The stock comparison has no accepted matches for this performer.")
     return song, weights

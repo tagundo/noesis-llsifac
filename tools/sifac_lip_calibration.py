@@ -32,6 +32,15 @@ def _check_weight(weight):
         raise ValueError("A measured lip clip weight must be finite and within 0–1.")
 
 
+def reference_weight_is_stable(document, pair):
+    alignment = document.get("alignment")
+    extended = isinstance(alignment, dict) and alignment.get("method") == "cue-domain-extended"
+    stable = pair.get("reference_weight_stable", None if extended else True)
+    if type(stable) is not bool:
+        raise ValueError("An extended lip comparison needs a boolean stability result for every measured weight.")
+    return stable
+
+
 def _candidate(song_rows, *, split):
     # Fit a median of song medians so a long track cannot drown out a short one.
     bins = [{song: [weight for duration, weight in rows if not split or (duration <= SHORT_FRAMES) == short]
@@ -84,6 +93,7 @@ def fit_profile(song_documents):
         pairs = document.get("pairs")
         if not isinstance(pairs, list) or not pairs:
             raise ValueError(f"Calibration song {song} has no accepted clip pairs.")
+        stable_count = 0
         for pair in pairs:
             if not isinstance(pair, dict):
                 raise ValueError("A matched lip clip pair must be an object.")
@@ -91,7 +101,12 @@ def fit_profile(song_documents):
             _check_shape(shape)
             _check_duration(duration)
             _check_weight(weight)
+            if not reference_weight_is_stable(document, pair):
+                continue
             shapes[shape].setdefault(song, []).append((duration, float(weight)))
+            stable_count += 1
+        if not stable_count:
+            raise ValueError(f"Calibration song {song} has no stock weights stable around the selected clock.")
         songs.add(song)
     if len(songs) < 2:
         raise ValueError("Lip calibration needs matches from at least two distinct songs.")
