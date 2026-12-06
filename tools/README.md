@@ -607,6 +607,20 @@ python3 tools/sifac_lip_sync.py export --modtools "$modtools" \
 `--stock-fades`를 함께 지정하면 각 음소의 양쪽에 최대 0.10초의 완만한 전환을 넣습니다.
 짧은 음소의 각 전환은 해당 구간 길이의 절반으로 제한합니다.
 
+같은 연속 모프 얼굴을 사용하는 순정 참조에서 반복 음소 경계를 옮기려면 비교와
+`export --reference`에 각각 `--repeat-joins`를 추가합니다. 원본과 순정에서 같은
+모음의 두 큐가 정확히 맞닿고, 정렬된 경계 차이가 60Hz 한 프레임 이내이며, 순정
+경계 양쪽이 최대값의 절반 이상을 유지하는 경우 해당 끝점 두 값만 가져옵니다.
+이미 지정된 출연자 슬롯, 원본 큐의 시간, 개별 최대 강도 및 바깥쪽 전환은 함께 보존됩니다.
+
+순정 MV 없이 원본 촬영에서 반복 음소를 확인한 곡은 `export --profile`과
+`--repeat-join-evidence`를 사용합니다. 이 JSON의 `schema`는 `sifac-lip-repeat-evidence/1`이며,
+`lyricsSha256`, `performerId`, `captureSha256`, `joins`가 필요합니다. `joins` 항목마다
+`sourceShape`, 오른쪽 원본 큐의 `sourceFrame`, `easeOutEnd`, `easeInStart`를 기록합니다.
+끝점 값은 0~1이며, 연속 모프 얼굴의 관측 결과로 정합니다. 둘 중 한 옵션으로 만든
+`sifac-lip-plan/3`에는 최대 0.10초 전환이 함께 포함됩니다. Rina 보드처럼 입 모양을
+단계별로 표시하는 얼굴은 별도의 변환이 필요합니다.
+
 SIFAS 대상 얼굴에 작은 `I` 전용 포즈가 없으면 원본 SIFAC 얼굴의 열린 정도를 재서
 기본 `I` 포즈에 반영할 수 있습니다. 원본 얼굴 메시에서 위·아래 입술 중앙 정점의
 번호를 확인한 뒤 `sifac_lip_geometry.py`로 측정합니다. 예를 들어 검증한 니코 얼굴은

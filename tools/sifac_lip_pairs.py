@@ -304,7 +304,8 @@ def _member_coverage(source, member, matches):
 
 
 def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int, int], *,
-                  song_id: str, offset_frames: int | None = None, lyrics_lanes: dict[int, int] | None = None) -> dict:
+                  song_id: str, offset_frames: int | None = None, lyrics_lanes: dict[int, int] | None = None,
+                  repeat_joins: bool = False) -> dict:
     """Pair stock assets using source-member-ID to 1-based SIFAS Original slot mapping."""
     if not (isinstance(song_id, str) and re.fullmatch(r"[0-9]{4}", song_id)
             and isinstance(member_slots, dict) and member_slots
@@ -340,7 +341,7 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
         coverage[member] = {"sifas_slot": slot, **_member_coverage(source, member, matches)}
     if not pairs:
         raise ValueError("No same-vowel stock clips met the overlap criteria.")
-    return {"song_id": song_id, "pairs": pairs, "source_sha256": sha256(lyrics_raw).hexdigest(),
+    result = {"song_id": song_id, "pairs": pairs, "source_sha256": sha256(lyrics_raw).hexdigest(),
             "stock_sha256": sha256(timeline_raw).hexdigest(), "member_slots": member_slots, "lyrics_lanes": member_lanes,
             "offset_frames": offset, "alignment": clock, "source_end_seconds": source_end / FPS,
             "stock_timeline_seconds": duration, "source_cues": sum(map(len, source.values())), "member_coverage": coverage,
@@ -349,3 +350,8 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
                         "Stock weights are authored clip values before native timing, blending, and per-head scaling.",
                         "Multiple performers may share the same original common source cue.",
                         "Personal coincidences share a vowel and at least half the cue's time with another selected source actor."]}
+    if repeat_joins:
+        from sifac_lip_repeats import read_stock_repeat_joins
+
+        result["stock_repeat_joins"] = read_stock_repeat_joins(timeline_raw, source, stock, pairs, offset)
+    return result

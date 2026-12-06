@@ -14,6 +14,7 @@ from sifac_lip_calibration import apply_weight, fit_profile, reference_weight_is
 
 PLAN_SCHEMA = "sifac-lip-plan/1"
 FADE_PLAN_SCHEMA = "sifac-lip-plan/2"
+REPEAT_PLAN_SCHEMA = "sifac-lip-plan/3"
 _CUE_ID = ("sourceShape", "sourceFrame", "sourceDurationFrames")
 _MAX_JSON_BYTES = 32 << 20
 _STOCK_EASE_SECONDS = .1
@@ -55,7 +56,8 @@ def _compare(args):
     from webtools.core.sifac_stage_timeline import MAX_FILE_BYTES
 
     return compare_stock(_read(args.lyrics, MAX_FILE_BYTES), _read(args.stock_timeline, MAX_SOURCE_BYTES), args.member_slots,
-                         song_id=args.song_id, offset_frames=args.offset_frames, lyrics_lanes=args.lyric_lanes)
+                         song_id=args.song_id, offset_frames=args.offset_frames, lyrics_lanes=args.lyric_lanes,
+                         repeat_joins=args.repeat_joins)
 
 
 def _calibrate(args):
@@ -106,10 +108,67 @@ def _small_i_geometry(raw, performer_id):
     return {"headSha256": geometry["headSha256"], "iSmallApertureRatio": ratio}
 
 
+def _reference_repeat_joins(document, performer_id):
+    joins = document.get("stock_repeat_joins")
+    if not isinstance(joins, list):
+        raise ValueError("Recompare this stock Timeline with --repeat-joins to use its measured repeat edges.")
+    if not isinstance(document.get("stock_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", document["stock_sha256"]):
+        raise ValueError("The repeat edges need the source stock Timeline checksum.")
+    matches = {row["target_clip"]: row for row in document["pairs"]
+               if row.get("member_id") == performer_id and isinstance(row.get("target_clip"), str)
+               and reference_weight_is_stable(document, row)}
+    edges = {}
+    for join in joins:
+        if not isinstance(join, dict):
+            raise ValueError("Stock repeat edges must be objects.")
+        if join.get("member_id") != performer_id:
+            continue
+        shape, frame = join.get("shape"), join.get("source_frame")
+        left_id, right_id = join.get("left_target_clip"), join.get("right_target_clip")
+        values = join.get("ease_out_end"), join.get("ease_in_start")
+        if (type(shape) is not int or type(frame) is not int or (shape, frame) in edges
+                or not isinstance(left_id, str) or not isinstance(right_id, str)
+                or any(type(value) not in (int, float) or not math.isfinite(value) or not .5 <= value <= 1. for value in values)):
+            raise ValueError("The stock comparison has an invalid or duplicate repeat edge.")
+        left, right = matches.get(left_id), matches.get(right_id)
+        if (left is None or right is None or left["shape"] != shape or right["shape"] != shape
+                or left["source_start_frames"] + left["duration_frames"] != frame or right["source_start_frames"] != frame):
+            raise ValueError("The stock repeat edge must refer to both exact matched source cues.")
+        edges[shape, frame] = values
+    return edges
+
+
+def _source_repeat_joins(raw, lyrics_raw, performer_id):
+    document = json.loads(raw)
+    if (not isinstance(document, dict) or document.get("schema") != "sifac-lip-repeat-evidence/1"
+            or document.get("lyricsSha256") != sha256(lyrics_raw).hexdigest()
+            or type(document.get("performerId")) is not int or document["performerId"] != performer_id
+            or not isinstance(document.get("captureSha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", document["captureSha256"])
+            or not isinstance(document.get("joins"), list) or not document["joins"]):
+        raise ValueError("Choose observed repeat edges for the exact original lyrics, source performer, and recorded capture.")
+    edges = {}
+    for row in document["joins"]:
+        if not isinstance(row, dict):
+            raise ValueError("Observed repeat edges must be objects.")
+        shape, frame = row.get("sourceShape"), row.get("sourceFrame")
+        values = row.get("easeOutEnd"), row.get("easeInStart")
+        if (type(shape) is not int or not 1 <= shape <= 7 or type(frame) is not int or frame < 0
+                or (shape, frame) in edges or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in values)):
+            raise ValueError("The source capture evidence has an invalid or duplicate repeat edge.")
+        edges[shape, frame] = values
+    return edges
+
+
 def make_plan(lyrics_raw, calibration_raw, *, performer_id, audio_lead, duration, lyric_lane=None,
-              stock_reference=False, stock_fades=False, small_i_geometry_raw=None):
+              stock_reference=False, stock_fades=False, small_i_geometry_raw=None, repeat_joins=False,
+              source_repeat_evidence_raw=None):
     from webtools.core.sifac_native_lips import lyrics
 
+    if (repeat_joins and not stock_reference) or (stock_reference and source_repeat_evidence_raw is not None):
+        raise ValueError("Use --repeat-joins with --reference, or supply --repeat-join-evidence with --profile.")
+    repeat_joins = repeat_joins or source_repeat_evidence_raw is not None
+    stock_fades = stock_fades or repeat_joins
     document = json.loads(calibration_raw)
     if stock_reference:
         song, measured = _reference_weights(document, lyrics_raw, performer_id, lyric_lane)
@@ -143,6 +202,20 @@ def make_plan(lyrics_raw, calibration_raw, *, performer_id, audio_lead, duration
     plan = {"schema": FADE_PLAN_SCHEMA if stock_fades else PLAN_SCHEMA, "lyricsSha256": sha256(lyrics_raw).hexdigest(),
             "performerId": performer_id, "audioLeadMs": audio_lead, "durationSeconds": duration,
             "cueWeights": weights, "calibration": {"sha256": sha256(calibration_raw).hexdigest(), "songs": songs}}
+    if repeat_joins:
+        from sifac_lip_repeats import apply_repeat_joins
+
+        if stock_reference:
+            edges = _reference_repeat_joins(document, performer_id)
+            receipt = {"method": "sameSongStockEdges", "stockTimelineSha256": document["stock_sha256"]}
+        else:
+            edges = _source_repeat_joins(source_repeat_evidence_raw, lyrics_raw, performer_id)
+            receipt = {"method": "sourceCaptureEdges", "sourceEvidenceSha256": sha256(source_repeat_evidence_raw).hexdigest()}
+        count = apply_repeat_joins(cues, weights, edges)
+        if not stock_reference and count != len(edges):
+            raise ValueError("An observed repeat edge does not join two identical adjacent cues in this playback range.")
+        plan["schema"] = REPEAT_PLAN_SCHEMA
+        plan["repeatJoins"] = {**receipt, "count": count}
     if stock_reference:
         plan["matchedStockCues"] = matched
     if small_i is not None:
@@ -161,7 +234,9 @@ def _export(args):
                      performer_id=args.performer_id, audio_lead=args.audio_lead_ms,
                      duration=args.duration, lyric_lane=args.lyric_lane,
                      stock_reference=args.reference is not None, stock_fades=args.stock_fades,
-                     small_i_geometry_raw=_read(args.small_i_geometry, _MAX_JSON_BYTES) if args.small_i_geometry else None)
+                     small_i_geometry_raw=_read(args.small_i_geometry, _MAX_JSON_BYTES) if args.small_i_geometry else None,
+                     repeat_joins=args.repeat_joins,
+                     source_repeat_evidence_raw=_read(args.repeat_join_evidence, _MAX_JSON_BYTES) if args.repeat_join_evidence else None)
 
 
 def main(argv=None):
@@ -177,6 +252,7 @@ def main(argv=None):
     compare.add_argument("--lyric-lanes", type=partial(_member_slots, destination_limit=100, example="11:2,12:3"),
                          help="Source member to raw personal lyrics lane if the cast uses renumbered lanes.")
     compare.add_argument("--offset-frames", type=int, help="Measured SIFAS minus SIFAC offset at 60 Hz.")
+    compare.add_argument("--repeat-joins", action="store_true", help="Read measured stock curve edges for supported same-vowel joins.")
     compare.set_defaults(run=_compare)
 
     calibrate = commands.add_parser("calibrate", help="Validate strength estimates against held-out songs.")
@@ -190,6 +266,10 @@ def main(argv=None):
     strength.add_argument("--profile", type=Path, help="Cross-song calibration profile.")
     strength.add_argument("--reference", type=Path, help="Same-song stock pair JSON for per-cue strengths.")
     export.add_argument("--stock-fades", action="store_true", help="Add the validated smooth stock-style cue ramps.")
+    export.add_argument("--repeat-joins", action="store_true",
+                        help="Keep measured repeat edges from --reference for the same continuous blendshape head.")
+    export.add_argument("--repeat-join-evidence", type=Path,
+                        help="Repeat edges observed in a source capture, for a verified continuous blendshape head.")
     export.add_argument("--small-i-geometry", type=Path,
                         help="Measured source aperture ratio when the target head has no separate small-I pose.")
     export.add_argument("--performer-id", type=int, required=True)
