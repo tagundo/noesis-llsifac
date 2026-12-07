@@ -6,16 +6,17 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
-from struct import pack, unpack
+from struct import error as StructError, pack, unpack
 
 from btl_parse import MAX_FILE_BYTES, parse_btlb
+from sifac_stage_resources import inspect_inputs, link_gimmicks
 
 
 SCHEMA = "sifac-stage-audit/1"
 _GROUP_SELECTOR = 299
 # ModTools' verified ordinary PS4 stage program uses this track.
 _ORDINARY_GROUP_TRACK = (3, 1)
-_MAX_LIGHTING_BYTES = 1 << 20
+_MAX_CONTROL_BYTES = 1 << 20
 
 
 def _identity(path, size, digest):
@@ -46,32 +47,72 @@ def _record_file(value, role, issues):
         return None
 
 
-def _light_controls(value, identity, decode, issues):
-    if identity is None or decode is None:
-        return None
-    path = Path(value)
+def _control_bytes(role, path, pinned, candidates, issues):
+    if path is None:
+        distinct = {identity["sha256"]: (identity, data) for identity, data in candidates}
+        if len(distinct) > 1:
+            issues.append({"role": role, "detail": "Multiple distinct archive controls were found. Select one explicitly.",
+                           "candidates": [identity for identity, data in distinct.values()]})
+        return next(iter(distinct.values())) if len(distinct) == 1 else (None, None)
+    if pinned is None:
+        return None, None
+    path = Path(path)
     try:
         with path.open("rb") as stream:
-            raw = stream.read(_MAX_LIGHTING_BYTES + 1)
-        if len(raw) > _MAX_LIGHTING_BYTES:
-            raise ValueError("The source stage LGT exceeds the inspection limit.")
-        if _identity(path, len(raw), sha256(raw).hexdigest()) != identity:
-            raise ValueError("The source stage LGT changed before inspection.")
-        sections = decode(raw)["sections"]
+            data = stream.read(_MAX_CONTROL_BYTES + 1)
+        if len(data) > _MAX_CONTROL_BYTES:
+            raise ValueError("The source stage control exceeds the inspection limit.")
+        if _identity(path, len(data), sha256(data).hexdigest()) != pinned:
+            raise ValueError("The source stage control changed before inspection.")
+        return pinned, data
+    except (OSError, ValueError) as error:
+        issues.append({"role": role, "name": path.name, "detail": getattr(error, "strerror", None) or str(error)})
+        return pinned, None
+
+
+def _decode_control(role, identity, raw, decoder, issues):
+    if raw is None:
+        return None
+    if decoder is None:
+        issues.append({"role": role, "name": identity["name"], "detail": "A compatible SIFAS ModTools decoder is required."})
+        return None
+    try:
+        return decoder(raw)
+    except (OSError, ValueError, StructError) as error:
+        issues.append({"role": role, "name": identity["name"], "detail": getattr(error, "strerror", None) or str(error)})
+        return None
+
+
+def _light_controls(identity, raw, decoder, issues):
+    source = _decode_control("lighting", identity, raw, decoder, issues)
+    if source is not None:
+        sections = source["sections"]
         diffusion = sections.get("diffusionData", {})
         words = diffusion.get("words", [])
         if len(words) == 4:
             step, parameter, parameter2 = unpack("<3f", pack("<3I", *words[:3]))
             if all(map(math.isfinite, (step, parameter, parameter2))):
-                # These are the PS4 CPU renderer's destinations. The shader
-                # equations for both diffusion parameters are still unknown.
+                # Preserve the renderer's source uniform inputs in the receipt.
                 diffusion = {**diffusion, "textureStepPixels": step, "diffusionParamW": parameter,
                              "diffusionParam2X": parameter2, "tintRgb8": list(pack("<I", words[3])[:3])}
                 sections = {**sections, "diffusionData": diffusion}
         return sections
-    except (OSError, ValueError) as error:
-        issues.append({"role": "lighting", "name": path.name, "detail": getattr(error, "strerror", None) or str(error)})
-        return None
+    return None
+
+
+def modtools_stage_decoders():
+    """Use the same source control readers as the stage composer."""
+    from importlib import import_module
+
+    decoders = {}
+    for role, module, name in (("gimmick", "sifac_stage_cues", "parse_gimmick_data"),
+                               ("lighting", "sifac_stage_lighting", "parse_stage_light_data"),
+                               ("laser", "sifac_stage_lighting", "parse_stage_laser_data")):
+        try:
+            decoders[f"{role}_decoder"] = getattr(import_module(f"webtools.core.{module}"), name)
+        except (ImportError, AttributeError):
+            decoders[f"{role}_decoder"] = None
+    return decoders
 
 
 def _inspect_timeline(raw, *, name, mode, issues):
@@ -110,7 +151,8 @@ def _inspect_timeline(raw, *, name, mode, issues):
 
 
 def audit_stage(timeline=None, *, gimmicks=None, lighting=None, laser=None, props=(), mode="port", source_fps=60,
-                lighting_decoder=None):
+                assets=(), archives=(), lighting_decoder=None, gimmick_decoder=None, laser_decoder=None,
+                inspect_controls=False):
     """Collect source evidence and report stage problems independently of other MV work.
 
     The stage mode records the user's intended source or stock stage. This
@@ -143,8 +185,32 @@ def audit_stage(timeline=None, *, gimmicks=None, lighting=None, laser=None, prop
               "props": [artifact for path in props if (artifact := _record_file(path, "prop", issues)) is not None]}
     report = {"schema": SCHEMA, "mode": mode, "clock": {"unit": "source_frames", "fps": source_fps},
               "inputs": inputs, "timeline": track_report, "issues": issues, "nativeVerified": False}
-    if lighting_decoder is not None and lighting is not None:
-        report["source_lighting_controls"] = _light_controls(lighting, inputs["lighting"], lighting_decoder, issues)
+    resources, controls = inspect_inputs(assets, archives, issues)
+    if assets or archives:
+        report["source_assets"] = resources
+    if lighting_decoder is not None or inspect_controls or archives:
+        inputs["lighting"], raw = _control_bytes("lighting", lighting, inputs["lighting"], controls["lighting"], issues)
+        if raw is not None or lighting is not None:
+            sections = _light_controls(inputs["lighting"], raw, lighting_decoder, issues)
+            report["source_lighting_controls"] = sections
+            if sections is not None:
+                post = {key: sections[key] for key in ("fogData", "diffusionData", "dofData", "colorCorrectionData")
+                        if key in sections}
+                if post:
+                    report["source_post_profile"] = {"asset": inputs["lighting"], "sections": post}
+    if gimmick_decoder is not None or inspect_controls or archives:
+        inputs["gimmicks"], raw = _control_bytes("gimmicks", gimmicks, inputs["gimmicks"], controls["gimmicks"], issues)
+        descriptors = _decode_control("gimmicks", inputs["gimmicks"], raw, gimmick_decoder, issues)
+        if descriptors is not None:
+            try:
+                report["source_gimmick_links"] = link_gimmicks(raw, descriptors, track_report, resources)
+            except (ValueError, StructError) as error:
+                issues.append({"role": "gimmicks", "name": inputs["gimmicks"]["name"], "detail": str(error)})
+    if laser_decoder is not None or inspect_controls or archives:
+        inputs["laser"], raw = _control_bytes("laser", laser, inputs["laser"], controls["laser"], issues)
+        laser_controls = _decode_control("laser", inputs["laser"], raw, laser_decoder, issues)
+        if laser_controls is not None:
+            report["source_laser_controls"] = laser_controls
     return report
 
 
@@ -155,21 +221,23 @@ def main(argv=None):
     parser.add_argument("--lighting", type=Path, help="decoded source light_data.lgt")
     parser.add_argument("--laser", type=Path)
     parser.add_argument("--prop", type=Path, action="append", default=[])
+    parser.add_argument("--asset", type=Path, action="append", default=[], help="extracted EFX, BTX, MAD or shader file")
+    parser.add_argument("--archive", type=Path, action="append", default=[], help="original stage, effect or shader archive")
     parser.add_argument("--mode", choices=("port", "stock"), default="port")
     parser.add_argument("--modtools", type=Path, help="SIFAS ModTools checkout for decoding source LGT controls")
     args = parser.parse_args(argv)
-    decoder = None
+    decoders = {}
     if args.modtools is not None:
         from sifac_lip_sync import _use_modtools
 
         try:
             _use_modtools(args.modtools)
-            from webtools.core.sifac_stage_lighting import parse_stage_light_data
         except (OSError, ImportError, ValueError) as error:
             parser.exit(1, f"{error}\n")
-        decoder = parse_stage_light_data
+        decoders = modtools_stage_decoders()
     report = audit_stage(args.timeline, gimmicks=args.gimmicks, lighting=args.lighting,
-                         laser=args.laser, props=args.prop, mode=args.mode, lighting_decoder=decoder)
+                         laser=args.laser, props=args.prop, mode=args.mode, assets=args.asset,
+                         archives=args.archive, inspect_controls=True, **decoders)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
 
 

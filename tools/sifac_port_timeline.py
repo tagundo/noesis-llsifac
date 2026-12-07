@@ -186,19 +186,19 @@ def _face(raw, name, member, spec, root, clock):
 
 
 def _stage(spec, root):
-    from sifac_stage_audit import audit_stage
+    from sifac_stage_audit import audit_stage, modtools_stage_decoders
 
     fields = ("timeline", "gimmicks", "lighting", "laser")
-    _fields(spec, "stage", (), (*fields, "props", "mode"))
-    props = spec.get("props", [])
-    if not isinstance(props, list) or len(props) > 32:
-        raise ValueError("Choose a list of up to 32 source prop files.")
+    _fields(spec, "stage", (), (*fields, "props", "assets", "archives", "mode"))
     files = {key: _path(root, spec[key], key) for key in fields if key in spec}
-    if "lighting" in files:
-        from webtools.core.sifac_stage_lighting import parse_stage_light_data
-
-        files["lighting_decoder"] = parse_stage_light_data
-    return audit_stage(**files, props=[_path(root, prop, "prop") for prop in props], mode=spec.get("mode", "port"))
+    sources = {}
+    for field, limit in (("props", 32), ("assets", 256), ("archives", 32)):
+        paths = spec.get(field, [])
+        if not isinstance(paths, list) or len(paths) > limit:
+            raise ValueError(f"Choose a list of up to {limit} source stage {field}.")
+        sources[field] = [_path(root, path, field) for path in paths]
+    return audit_stage(**files, **sources, mode=spec.get("mode", "port"), inspect_controls=True,
+                       **modtools_stage_decoders())
 
 
 def _track_map(raw, name):

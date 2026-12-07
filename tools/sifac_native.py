@@ -150,13 +150,13 @@ def parse_arc(data: bytes) -> list[ArcEntry]:
 
     names: list[str] = []
     for i in range(files):
-        type_tag = data[pos:pos + 4].split(b"\x00", 1)[0].decode("ascii", "replace")
+        type_tag = bytes(data[pos:pos + 4]).split(b"\x00", 1)[0].decode("ascii", "replace")
         pos += 4
         # UNK1 u16, IDX u16, HASH u32, UNK2 u16, NSIZE u16, UNK3 u32  (16 bytes)
         # NSIZE sits at +10 (2+2+4+2), name data starts after the full 16.
         nsize = struct.unpack_from("<H", data, pos + 10)[0]
         pos += 16
-        raw = data[pos:pos + nsize]
+        raw = bytes(data[pos:pos + nsize])
         pos += nsize
         name = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
         if name == "":

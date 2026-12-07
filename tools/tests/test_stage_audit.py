@@ -2,14 +2,18 @@
 
 from hashlib import sha256
 from pathlib import Path
+from struct import pack_into
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from btl_parse import CELL, DESCRIPTOR, EVENT, HEADER
+from sifac_port_timeline import _stage
 from sifac_stage_audit import SCHEMA, audit_stage
+from test_native import build_arc, make_cmp
 
 
 def stage_timeline(group_payload=b"\x02\0\0\0"):
@@ -29,6 +33,61 @@ def stage_timeline(group_payload=b"\x02\0\0\0"):
     table = descriptors + cells + b"".join(rows)
     header = HEADER.pack(b"BTL\0", 2, 6, 3, 1, HEADER.size + len(table) - 20)
     return header + table + source
+
+
+def _effect(texture_index=0):
+    emitter, table = 0x1D0, 0x1D0 + 0x1880
+    raw = bytearray(table + 0x50 + 0x230)
+    pack_into("<I4xI", raw, 0, 0x05080201, len(raw))
+    pack_into("<I", raw, 0xBC, 1)
+    pack_into("<I", raw, 0xE4, 60)
+    raw[emitter] = 1
+    name = "エミッタ".encode("cp932")
+    raw[emitter + 0x28:emitter + 0x28 + len(name)] = name
+    pack_into("<iI", raw, emitter + 0x598 + 4, texture_index, 1)
+    pack_into("<4I", raw, emitter + 0x598 + 0x14, 4, 4, 2, 24)
+    pack_into("<I", raw, table, 1)
+    pack_into("<I", raw, table + 0x50, 0xBEEF5555)
+    raw[table + 0x54:table + 0x58] = b"Star"
+    return bytes(raw)
+
+
+def _texture(sample):
+    raw = bytearray(64)
+    raw[:4] = b"btx\0"
+    pack_into("<HH", raw, 8, 256, 128)
+    pack_into("<I", raw, 0x18, 48)
+    pack_into("<I", raw, 0x24, 40)
+    raw[40:44] = b"star"
+    raw[48] = sample
+    return bytes(raw)
+
+
+def _gimmicks():
+    raw = bytearray(0x110)
+    raw[:4] = b"BLBN"
+    raw[16:24] = b"SYM\0\x18\0\0\0"
+    pack_into("<QQ4xI", raw, 28, 0x80, 0x40, 0x70)
+    raw[0x40:0x50] = b"s_gimmick_datas\0"
+    pack_into("<I", raw, 0x80 + 0x58, 31)
+    return bytes(raw)
+
+
+def _material():
+    raw = bytearray(0x150)
+    raw[:8] = b"mad\x00200\0"
+    pack_into("<H", raw, 10, 1)
+    pack_into("<I", raw, 24, 0x40)
+    pack_into("<HH", raw, 40, 1, 1)
+    pack_into("<II", raw, 48, 0xA0, 0xD0)
+    pack_into("<I", raw, 0x44, 0x100)
+    pack_into("<HB", raw, 0x64, 0, 1)
+    pack_into("<4I", raw, 0xA0, 0x123, 0x120, 0, 0x130)
+    pack_into("<I", raw, 0xD4, 0x110)
+    raw[0xD0 + 22] = 1
+    for offset, name in ((0x100, b"Material"), (0x110, b"ll3model-stage"), (0x120, b"star"), (0x130, b"DiffuseMap")):
+        raw[offset:offset + len(name)] = name
+    return bytes(raw)
 
 
 class StageAuditTests(unittest.TestCase):
@@ -123,6 +182,57 @@ class StageAuditTests(unittest.TestCase):
         self.assertEqual(invalid["inputs"], identity_only["inputs"])
         self.assertIsNone(invalid["source_lighting_controls"])
         self.assertEqual([issue["detail"] for issue in invalid["issues"]], ["Invalid source LGT."])
+
+    def test_native_plan_resolves_original_groups_effect_ids_and_btx_members(self):
+        gmk, effect, texture = _gimmicks(), _effect(), _texture(0x80)
+        control_bundle = build_arc([("", "gimmick_data.gmk", gmk), ("", "light_data.lgt", b"BLBN")])
+        archive = build_arc([("acc", "data", make_cmp(control_bundle)), ("efx", "ef_031_example", effect),
+                             ("", "material.mad", _material()),
+                             ("tex", "label", texture), ("SARC", "native", build_arc([("bin", "shader", b"GCN")]))])
+
+        def gimmick_decoder(raw):
+            self.assertEqual(raw, gmk)
+            return [{"kind": 6, "name": "screen", "unknownIds": [-1, 2, -1]}]
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "stage.pac").write_bytes(archive)
+            (root / "timeline.btlb").write_bytes(stage_timeline())
+            (root / "alternative.btx").write_bytes(_texture(0x90))
+            (root / "ef_032_unknown.efx").write_bytes(b"unsupported particle")
+            (root / "ef_033_dangling.efx").write_bytes(_effect(1))
+            decoders = {"gimmick_decoder": gimmick_decoder,
+                        "lighting_decoder": lambda data: {"sections": {"fogData": {"near": 30}}}}
+            spec = {"timeline": "timeline.btlb", "archives": ["stage.pac"]}
+            with patch("sifac_stage_audit.modtools_stage_decoders", return_value=decoders):
+                report = _stage(spec, root)
+                problematic = _stage({**spec, "assets": ["alternative.btx", "ef_032_unknown.efx",
+                                                         "ef_033_dangling.efx"]}, root)
+
+        self.assertEqual(report["issues"], [])
+        self.assertFalse(report["nativeVerified"])
+        self.assertEqual(report["inputs"]["lighting"]["memberPath"], ["data.pac", "light_data.lgt"])
+        self.assertEqual(report["source_post_profile"]["sections"], {"fogData": {"near": 30}})
+        links = report["source_gimmick_links"]
+        self.assertEqual(links["ordinaryCueLinks"][0]["descriptorOrdinals"], [0])
+        descriptor, = links["descriptors"]
+        self.assertEqual(descriptor["effectRegistryId"], 31)
+        self.assertEqual(descriptor["effectAsset"]["status"], "resolved")
+        particle, = report["source_assets"]["effects"]
+        self.assertEqual(particle["emitters"][0]["name"], "エミッタ")
+        self.assertEqual(particle["emitters"][0]["textureSlots"][0]["resource"], "Star")
+        self.assertEqual(particle["textures"][0]["asset"]["candidates"][0]["sha256"], sha256(texture).hexdigest())
+        materials, = report["source_assets"]["materials"]
+        self.assertEqual(materials["materialBindings"], [{"material": "Material", "shaderIndices": [0]}])
+        shader, = materials["shaders"]
+        self.assertEqual(shader["name"], "ll3model-stage")
+        self.assertEqual(shader["textures"][0]["asset"]["status"], "resolved")
+        self.assertEqual([row["memberPath"] for row in report["source_assets"]["shaderFiles"]],
+                         [["native.sarc"], ["native.sarc", "shader.bin"]])
+        self.assertEqual(problematic["source_assets"]["effects"][0]["textures"][0]["asset"]["status"], "ambiguous")
+        self.assertEqual(problematic["source_assets"]["effects"][1]["registryId"], 32)
+        self.assertEqual([issue["detail"] for issue in problematic["issues"]],
+                         ["Unsupported source EFX header.", "Dangling EFX texture index."])
 
 
 if __name__ == "__main__":

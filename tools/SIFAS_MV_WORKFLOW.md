@@ -145,8 +145,12 @@ python3 tools/sifac_face_sync.py export --modtools ../SIFAS-MODDING-HELPING-TOOL
 눈 포즈를 포함한 계획이면 `face`에 `face_motions` 경로를 넣습니다.
 `performers`에는 실제 캐스트별로 행을 추가하고, 가사 계획에서 따로
 지정한 트랙이 있으면 `lips.lyrics_lane`에 같은 번호를 넣습니다.
-무대를 이식하는 경우 `stage.mode`는 `port`이며, `gimmicks`,
-`lighting`, `laser`, `props`에 해당하는 원본 파일이 있으면 지정합니다.
+무대를 이식하는 경우 `stage.mode`는 `port`입니다. `stage.archives`에
+원본 무대·이펙트·셰이더 PAC 경로를 지정합니다. 이미 추출한 EFX, BTX,
+MAD, 셰이더도 `stage.assets`에 추가할 수 있습니다. `gimmicks`,
+`lighting`, `laser`는 같은 종류의 설정이 여러 PAC에 있을 때 선택할
+원본 파일을 지정하는 데도 쓸 수 있습니다. `stage.props`에는 원본
+소품 파일을 지정합니다.
 
 ```bash
 python3 tools/sifac_port_timeline.py --modtools ../SIFAS-MODDING-HELPING-TOOLS \
@@ -201,7 +205,11 @@ Elichika 3D 무대에서 의상을 자유롭게 바꿀 경우에는 `--shared-di
 
 - `sifac_stage_audit.py` 또는 위 계획의 `stage`가 원본 큐 프레임,
   그룹 선택 명령의 확인된 필드, 미해석 페이로드, 입력 파일 해시를
-  남깁니다. 대상 무대는 ModTools에서 조립합니다. 이식하지 않는 구름,
+  남깁니다. 보고서에는 GMK 그룹과 이펙트 번호, EFX가 참조하는 BTX,
+  재질이 참조하는 원본 셰이더 이름, LGT에서 읽은 후처리 값이 포함됩니다.
+  찾을 수 없거나 후보가 여럿이면 해당 참조에 상태를 남깁니다. 이 확인은
+  원본 바이트와 연결 정보를 대상으로 하며, 엔진에서 재현되는지는 조립
+  후 재생으로 확인합니다. 대상 무대는 ModTools에서 조립합니다. 이식하지 않는 구름,
   안개, 레이저, 마이크가 빌려 온 템플릿에서 따라오지 않는지 확인합니다.
   효과 초기화에 필요한 순정 공유 셰이더 의존성은 별도로 유지합니다.
 - 폭죽 같은 무대 큐는 곡마다 원본 이벤트 프레임과 스코어 선행 시간을
