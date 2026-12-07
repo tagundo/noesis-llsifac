@@ -94,6 +94,36 @@ class StageAuditTests(unittest.TestCase):
                          ["Unrecognized stage group payload size.", "No recognized ordinary stage group cues."])
         self.assertEqual(stock["issues"], [])
 
+    def test_threads_existing_lgt_decode_and_preserves_raw_post_words(self):
+        data = b"BLBN\0\0\0\0"
+        words = [0x40400000, 0x3E99999A, 0x40400000, 0xFFFFFFFF]
+        source = {"fogData": {"near": 150.0, "far": 600.0}, "diffusionData": {"words": words},
+                  "dofData": {"farStart": 25.0, "farEnd": 500.0}}
+
+        def decode(raw):
+            self.assertEqual(raw, data)
+            return {"sections": source}
+
+        def malformed(raw):
+            raise ValueError("Invalid source LGT.")
+
+        with TemporaryDirectory() as temporary:
+            light = Path(temporary) / "light_data.lgt"
+            light.write_bytes(data)
+            identity_only = audit_stage(lighting=light, mode="stock")
+            result = audit_stage(lighting=light, mode="stock", lighting_decoder=decode)
+            invalid = audit_stage(lighting=light, mode="stock", lighting_decoder=malformed)
+
+        self.assertNotIn("source_lighting_controls", identity_only)
+        self.assertEqual(result["inputs"], identity_only["inputs"])
+        self.assertEqual(result["source_lighting_controls"], {
+            **source, "diffusionData": {"words": words, "textureStepPixels": 3.0, "diffusionParamW": 0.30000001192092896,
+                                       "diffusionParam2X": 3.0, "tintRgb8": [255, 255, 255]},
+        })
+        self.assertEqual(invalid["inputs"], identity_only["inputs"])
+        self.assertIsNone(invalid["source_lighting_controls"])
+        self.assertEqual([issue["detail"] for issue in invalid["issues"]], ["Invalid source LGT."])
+
 
 if __name__ == "__main__":
     unittest.main()

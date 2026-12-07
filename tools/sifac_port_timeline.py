@@ -194,6 +194,10 @@ def _stage(spec, root):
     if not isinstance(props, list) or len(props) > 32:
         raise ValueError("Choose a list of up to 32 source prop files.")
     files = {key: _path(root, spec[key], key) for key in fields if key in spec}
+    if "lighting" in files:
+        from webtools.core.sifac_stage_lighting import parse_stage_light_data
+
+        files["lighting_decoder"] = parse_stage_light_data
     return audit_stage(**files, props=[_path(root, prop, "prop") for prop in props], mode=spec.get("mode", "port"))
 
 
