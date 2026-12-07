@@ -1,10 +1,11 @@
 """Resolve extracted SIFAC performer motion and bind models before batch retargeting."""
 
 from collections import defaultdict
+from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 import json
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 import re
 from struct import error as StructError
@@ -56,10 +57,30 @@ def _song_clocks(path):
     if not isinstance(data, dict) or not data:
         raise ValueError("Song clocks must be keyed by four-digit SIFAC song IDs.")
     for song, span in data.items():
-        if (not re.fullmatch(r"[0-9]{4}", song) or not isinstance(span, dict) or set(span) != {"start", "end"}
-                or any(type(frame) is not int for frame in span.values()) or not 0 <= span["start"] < span["end"]):
-            raise ValueError(f"Choose an inclusive raw frame range for SIFAC song {song}.")
+        if not (re.fullmatch(r"[0-9]{4}", song) and isinstance(span, dict)
+                and type(span.get("start")) is int and span["start"] >= 0):
+            raise ValueError(f"Choose an aligned raw start frame for SIFAC song {song}.")
+        if set(span) == {"start", "end"} and type(span["end"]) is int and span["end"] > span["start"]:
+            continue
+        if set(span) == {"start", "audio_samples", "audio_rate"} and _valid_audio_counts(
+            span["audio_samples"], span["audio_rate"]
+        ):
+            continue
+        raise ValueError(f"Choose an inclusive raw end frame or exact audio sample count and rate for song {song}.")
     return data
+
+
+def _valid_audio_counts(samples, rate):
+    return type(samples) is int and samples > 0 and type(rate) is int and rate > 0
+
+
+def audio_source_end(start, samples, rate, fps):
+    """Return the inclusive authored frame covering the last instant of the audio."""
+    if type(start) is not int or start < 0 or not _valid_audio_counts(samples, rate):
+        raise ValueError("Set a non-negative source start and positive integer audio sample count and rate.")
+    if not isfinite(fps) or fps <= 0:
+        raise ValueError("The authored take has an invalid frame rate.")
+    return start + ceil(Fraction(samples, rate) * Fraction(str(fps)))
 
 
 def _bmarc_files(root):
@@ -73,9 +94,21 @@ def _key(pattern, name):
 
 def _rig_names(names):
     unique = set(names)
-    if len(unique) != len(names) or not _ARTICULATION <= unique:
-        raise ValueError("The source model has duplicate names or an incomplete performer bind skeleton.")
+    if len(unique) != len(names):
+        raise ValueError("The source model has duplicate bone names.")
     return unique
+
+
+def check_motion_binding(bones, tracks, *, take_name, model_name):
+    """Check an authored take against the original performer bind before retargeting."""
+    performer = _key(_MOTION, take_name)
+    model_cast = _key(_MODEL, model_name)
+    if performer and model_cast and performer != model_cast:
+        raise ValueError("The authored take and original model do not identify the same SIFAC cast.")
+    if not _ARTICULATION <= bones:
+        raise ValueError("The source model has an incomplete performer bind skeleton.")
+    if missing := tracks - bones:
+        raise ValueError("The source bind does not contain authored tracks: " + ", ".join(sorted(missing)))
 
 
 def _take(motion, archive, cast, chosen):
@@ -148,9 +181,17 @@ def plan_batch(motion_dir, models_dir, outdir, *, profile_file, take, defaults, 
                 if song is None or song != _key(_SONG, identity["take"]) or song not in clocks:
                     raise ValueError("Choose an aligned frame range for the exact authored song ID.")
                 span = clocks[song]
-                if span["end"] > identity["end_frame"]:
+                start = span["start"]
+                if "end" in span:
+                    end = span["end"]
+                else:
+                    end = audio_source_end(start, span["audio_samples"], span["audio_rate"], identity["fps"])
+                if end > identity["end_frame"]:
                     raise ValueError(f"The authored take does not cover the range for song {song}.")
-                job.update(song_id=song, source_start=span["start"], source_end=span["end"])
+                job.update(song_id=song, source_start=start, source_end=end)
+                if "audio_samples" in span:
+                    job.update(audio_samples=span["audio_samples"], audio_rate=span["audio_rate"],
+                               audio_duration=span["audio_samples"] / span["audio_rate"])
             rest = None
             if override := options.get("source_rest"):
                 rest = Path(override)
@@ -166,8 +207,7 @@ def plan_batch(motion_dir, models_dir, outdir, *, profile_file, take, defaults, 
                     raise ValueError(f"Ambiguous original mod_{cast}.bmarc models. Select source_rest in the profile.")
                 rest = exact[0]
             names = _rig_names(embedded) if rest is None else rig(rest)
-            if missing := tracks - names:
-                raise ValueError("The source bind does not contain authored tracks: " + ", ".join(sorted(missing)))
+            check_motion_binding(names, tracks, take_name=identity["take"], model_name=rest.stem if rest else "")
             for key in _PATH_OPTIONS[1:]:
                 if value := options.get(key):
                     path = Path(value).expanduser().resolve()

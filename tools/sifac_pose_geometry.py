@@ -2,10 +2,11 @@
 
 from math import isfinite
 
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 
 _SIDES = ("Left", "Right")
+_SHOULDERS = {"LeftShoulder", "RightShoulder"}
 _FINGERS = ("Thumb", "Index", "Middle", "Ring", "Pinky")
 _SPINE = ("Spine", "Spine1", "Spine2", "Neck", "Head", "Head_End")
 _EPSILON_SQUARED = 1e-14
@@ -97,7 +98,7 @@ def _bind_frames(source_ray, target_ray, source_guides, target_guides):
     return None, None
 
 
-def pose_calibration(source_bind, target_bind, axis):
+def pose_calibration(source_bind, target_bind, axis, *, preserve_shoulder_bind=True, stage_up=(0, 0, 1)):
     """Return a function mapping source pose matrices to shared target rotations.
 
     The bind and per-frame pose mappings use canonical joint names and Blender
@@ -106,6 +107,10 @@ def pose_calibration(source_bind, target_bind, axis):
     include a reflection. Only joints present in both binds and the sampled
     pose are returned. Target-only children can follow their resolved parent's
     pose using their own bind-local transforms.
+
+    The clavicles use animated rotation deltas on the target bind after
+    aligning its facing around the stage vertical. Arm, forearm, and hand
+    world orientation still use source landmarks.
     """
     change = axis.to_3x3()
     inverse = change.transposed()
@@ -133,6 +138,20 @@ def pose_calibration(source_bind, target_bind, axis):
 
     source_guides = _body_guides(source_points)
     target_guides = _body_guides(target_points)
+    if preserve_shoulder_bind and shared & _SHOULDERS:
+        up = _unit(Vector(stage_up))
+        if up is None:
+            raise ValueError("The stage up axis must be a non-zero, finite vector")
+        aligned = []
+        for guides in (source_guides, target_guides):
+            lateral = guides["lateral"]
+            frame = _frame(lateral - up * lateral.dot(up), up) if lateral is not None else None
+            aligned.append(frame)
+        source_facing, target_facing = aligned
+        if source_facing is not None and target_facing is not None:
+            facing_delta = source_facing @ target_facing.transposed()
+            for name in shared & _SHOULDERS:
+                target_rotations[name] = facing_delta @ target_rotations[name]
     for side in _SIDES:
         for guides, points in ((source_guides, source_points), (target_guides, target_points)):
             palm = _palm_frame(points, side)
@@ -141,6 +160,8 @@ def pose_calibration(source_bind, target_bind, axis):
     segments = {}
     for name, child, guides in _segments(shared):
         if name not in shared or name in segments or child not in shared:
+            continue
+        if preserve_shoulder_bind and name in _SHOULDERS:
             continue
         source, target = _bind_frames(
             _ray(source_points, name, child), _ray(target_points, name, child),

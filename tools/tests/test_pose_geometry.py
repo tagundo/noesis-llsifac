@@ -48,7 +48,7 @@ def test_geometric_pose():
     posed = {name: moving @ Vector(point) for name, point in positions.items()}
     posed["LeftHandIndex2"] += Vector((0, .01, -.05))
     posed["LeftHandIndex3"] += Vector((-.01, .015, -.07))
-    destination = dict(positions, Spine2=(0, 0, 1.62), LeftForeArm=(.65, .012, 1.37),
+    destination = dict(positions, Spine2=(0, 0, 1.62), LeftArm=(.4, 0, 1.54), LeftForeArm=(.65, .012, 1.37),
                        LeftHand=(.86, .04, 1.28), LeftHandMiddle1=(.95, .1, 1.21),
                        LeftHandIndex1=(.97, .08, 1.205), LeftHandPinky1=(.92, .12, 1.22),
                        LeftHandIndex2=(1.012, .1, 1.18), LeftHandIndex3=(1.028, .11, 1.16),
@@ -63,13 +63,22 @@ def test_geometric_pose():
     assert "Spine2" not in result
     for joint, child in [
         ("Spine1", "Neck"), ("Neck", "Head"), ("Head", "Head_End"),
-        ("LeftShoulder", "LeftArm"), ("LeftArm", "LeftForeArm"), ("LeftForeArm", "LeftHand"),
+        ("LeftArm", "LeftForeArm"), ("LeftForeArm", "LeftHand"),
         ("LeftHand", "LeftHandMiddle1"), ("LeftHandIndex1", "LeftHandIndex2"),
         ("LeftHandIndex2", "LeftHandIndex3"), ("LeftUpLeg", "LeftLeg"), ("LeftLeg", "LeftFoot"),
         ("LeftFoot", "LeftToeBase"), ("LeftToeBase", "LeftToeBase_End"),
     ]:
         assert _aim(result, target, pose, axis, joint, child) < 2e-5, joint
     assert _aim(result, target, pose, axis, "Hips", "LeftUpLeg", "RightUpLeg") < 2e-5
+
+    uncorrected = pose_calibration(source, target, axis, preserve_shoulder_bind=False)(pose)
+    assert _aim(uncorrected, target, pose, axis, "LeftShoulder", "LeftArm") < 2e-5
+    shoulder = result["LeftShoulder"]
+    facing = axis @ Matrix.Diagonal(Vector((1, -1, 1)))
+    assert _same_matrix(shoulder, axis @ moving @ axis.transposed() @ facing @ target_rotation)
+    assert not _same_matrix(shoulder, uncorrected["LeftShoulder"])
+    for name in ("LeftArm", "LeftForeArm", "LeftHand"):
+        assert _same_matrix(result[name], uncorrected[name])
 
     def palm_across(rig):
         hand = rig["LeftHand"].translation
@@ -91,7 +100,8 @@ def test_geometric_pose():
     dst_space.translation = (-.6, 1.7, 2.5)
     new_axis = dst_space.to_3x3() @ axis @ src_space.to_3x3().transposed()
     in_other_space = pose_calibration({n: src_space @ m for n, m in source.items()},
-                                      {n: dst_space @ m for n, m in target.items()}, new_axis)
+                                      {n: dst_space @ m for n, m in target.items()}, new_axis,
+                                      stage_up=dst_space.to_3x3() @ Vector((0, 0, 1)))
     other = in_other_space({n: src_space @ m for n, m in pose.items()})
     for name, rotation in result.items():
         assert _same_matrix(other[name], dst_space.to_3x3() @ rotation), name

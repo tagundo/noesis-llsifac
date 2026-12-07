@@ -1060,6 +1060,11 @@ def test_anim_song_trim():
         check(approx(sparse["stop"], full["stop"], 1e-6),
               "frame decimation retains the authored end frame")
 
+        exact = retarget("exact", frame_start=20, audio_samples=24_001, audio_rate=48_000)
+        manual = retarget("manual", frame_start=20, frame_end=36)
+        check(exact == manual and approx(exact["stop"], 16 / 30, 1e-7),
+              "soundtrack sample count keeps authored motion timing across the fractional end")
+
 
 def main():
     test_math()

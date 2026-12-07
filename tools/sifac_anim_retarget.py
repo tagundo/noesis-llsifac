@@ -65,6 +65,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_SKELETON = HERE / "data" / "sifas_core_skeleton.json"
+# Blender's --python executes the file without adding its directory to sys.path.
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 try:
     import bpy
@@ -763,8 +766,12 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   root_motion=True, twist_bones=True, twist_strength=1.0,
                   smooth=0, formats=("anim",), target_model=None,
                   song_length=None, verbose=True, source_rest=None, take=None,
-                  bundle_template=None, bundle_target=None, *, trim_mode="front"):
+                  bundle_template=None, bundle_target=None, *, trim_mode="front",
+                  audio_samples=None, audio_rate=None, preserve_shoulder_bind=True):
     formats = _output_formats(formats, bundle_template, bundle_target)
+    use_audio_clock = audio_samples is not None or audio_rate is not None
+    if use_audio_clock and (frame_end is not None or song_length is not None):
+        raise ValueError("Use the exact audio clock or manual motion trimming.")
     out_base = os.path.splitext(str(out_anim))[0]
     if "unity" in formats:
         from sifac_anim_to_bundle import HAVE_UNITYPY, inject_curves, sampled_clip
@@ -800,8 +807,17 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     f0, f1 = source.start, source.stop
     f0 = int(math.ceil(f0)) if frame_start is None else int(frame_start)
     f1 = int(math.floor(f1)) if frame_end is None else int(frame_end)
+    if use_audio_clock:
+        from sifac_bmarc_batch import audio_source_end
+
+        f1 = audio_source_end(frame_start, audio_samples, audio_rate, fps)
     if not math.isfinite(fps) or fps <= 0 or f0 > f1 or f0 < source.start or f1 > source.stop:
+        if use_audio_clock:
+            raise ValueError(f"The source take does not cover audio-aligned frames {f0}..{f1}.")
         raise ValueError("Choose a frame range inside the source take.")
+    if verbose and use_audio_clock:
+        print(f"[clock] {audio_samples}/{audio_rate} s audio ({audio_samples / audio_rate:.9f} s), "
+              f"authored frames {f0}..{f1} at {fps:g} fps")
 
     start, end = f0, f1
     f0, f1 = _trim_frame_range(start, end, fps, song_length, trim_mode)
@@ -825,7 +841,7 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
 
     G3 = _B().to_3x3() @ source.to_unity
     Binv3 = _B().to_3x3().inverted()
-    evaluate_pose = pose_calibration(source.bind, target_bind, G3)
+    evaluate_pose = pose_calibration(source.bind, target_bind, G3, preserve_shoulder_bind=preserve_shoulder_bind)
     target_rest = {name: matrix.to_quaternion().to_matrix() for name, matrix in target_bind.items()}
     if verbose:
         print("[align] authored world axes = %s" % [[round(x) for x in r] for r in G3])
@@ -900,6 +916,7 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
             hp_pos.append((local.x, local.y, local.z))
             root_delta.append(d_prefab)
 
+    del source
     for n in rot_bones:
         _ensure_sign_continuity(rot_seq[n])
 
@@ -1022,7 +1039,7 @@ def _run_bmarc_batch(args, formats):
                           root_motion=not args.no_root_motion, twist_bones=not args.no_twist_bones,
                           twist_strength=args.twist_strength, smooth=args.smooth, formats=job["formats"],
                           target_model=options.get("target_model"), song_length=args.song_length,
-                          trim_mode=args.trim_mode,
+                          trim_mode=args.trim_mode, preserve_shoulder_bind=not args.source_world_shoulders,
                           source_rest=options["source_rest"], take=job["take"],
                           bundle_template=options.get("bundle_template"), bundle_target=options.get("bundle_target"))
         except Exception as exc:  # Other actors can still finish the batch.
@@ -1040,7 +1057,7 @@ def main():
     ap.add_argument("--batch", help="folder of motions (FBX or same-rest by default, BMARC with --models-dir)")
     ap.add_argument("--outdir", help="output folder for --batch")
     ap.add_argument("--models-dir", help="original SIFAC model tree for strict multi-character BMARC batch matching")
-    ap.add_argument("--song-clocks", help="JSON mapping SIFAC song IDs to inclusive raw start/end frames")
+    ap.add_argument("--song-clocks", help="JSON mapping song IDs to raw start/end frames or raw start and exact audio counts")
     ap.add_argument("--profiles", help="JSON object of optional per-cast source and target paths, keyed like 01_honoka")
     ap.add_argument("--plan-only", action="store_true", help="print the strict BMARC batch plan without writing outputs")
     ap.add_argument("--member", default=None,
@@ -1054,6 +1071,10 @@ def main():
     ap.add_argument("--skeleton", default=None, help="override bundled skeleton JSON")
     ap.add_argument("--start", type=int, default=None, help="first frame (source)")
     ap.add_argument("--end", type=int, default=None, help="last frame (source)")
+    ap.add_argument("--audio-samples", type=int, metavar="COUNT",
+                    help="decoded soundtrack sample frames per channel, used with --audio-rate and --start")
+    ap.add_argument("--audio-rate", type=int, metavar="HZ",
+                    help="sample rate of that soundtrack; derives the inclusive motion end at the authored frame rate")
     ap.add_argument("--step", type=int, default=1, help="frame step (decimate)")
     ap.add_argument("--no-root-motion", action="store_true", help="skip Hips translation")
     ap.add_argument("--no-twist-bones", action="store_true",
@@ -1062,6 +1083,8 @@ def main():
     ap.add_argument("--twist-strength", type=float, default=1.0, metavar="X",
                     help="how strongly to drive the roll bones: 1.0 = the game's "
                          "own half-twist amount (default), 0 = none, >1 = stronger.")
+    ap.add_argument("--source-world-shoulders", action="store_true",
+                    help="use the arcade clavicle world direction for comparison; normally preserve the target bind")
     ap.add_argument("--smooth", type=int, default=0, metavar="FRAMES",
                     help="optional low-pass window (frames) to soften fast motion "
                          "(mostly the arms) toward a Humanoid-like feel; 0 = off "
@@ -1092,6 +1115,12 @@ def main():
         ap.error("--song-length must be finite")
     if args.start is not None and args.end is not None and args.start > args.end:
         ap.error("--start must not follow --end")
+    if args.audio_samples is not None or args.audio_rate is not None:
+        if (not args.sifac or args.batch or args.start is None or args.start < 0
+                or (args.audio_samples or 0) <= 0 or (args.audio_rate or 0) <= 0):
+            ap.error("Use --audio-samples and --audio-rate with positive integers and an aligned --start for one motion.")
+        if args.end is not None or args.song_length is not None:
+            ap.error("Use the exact audio clock or manual motion trimming.")
     formats = [f.strip().lower() for f in args.format.split(",") if f.strip()]
     if args.models_dir or args.profiles or args.plan_only or args.song_clocks:
         if not args.batch or not args.models_dir or args.source_rest or args.sifac:
@@ -1144,7 +1173,8 @@ def main():
                               target_model=args.target_model,
                               song_length=args.song_length, trim_mode=args.trim_mode,
                               source_rest=source_rest, take=args.take,
-                              bundle_template=args.bundle_template, bundle_target=args.bundle_target)
+                              bundle_template=args.bundle_template, bundle_target=args.bundle_target,
+                              preserve_shoulder_bind=not args.source_world_shoulders)
             except Exception as e:  # keep going through the batch
                 print("[fail] %s: %s" % (fb.name, e))
                 failures += 1
@@ -1162,7 +1192,9 @@ def main():
                   target_model=args.target_model,
                   song_length=args.song_length, trim_mode=args.trim_mode,
                   source_rest=args.source_rest, take=args.take,
-                  bundle_template=args.bundle_template, bundle_target=args.bundle_target)
+                  bundle_template=args.bundle_template, bundle_target=args.bundle_target,
+                  audio_samples=args.audio_samples, audio_rate=args.audio_rate,
+                  preserve_shoulder_bind=not args.source_world_shoulders)
     return 0
 
 

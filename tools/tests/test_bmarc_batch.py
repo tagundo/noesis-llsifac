@@ -71,6 +71,47 @@ class BatchTests(unittest.TestCase):
         called.assert_called_once()
         self.assertEqual((called.call_args.kwargs["frame_start"], called.call_args.kwargs["frame_end"]), (25, 100))
 
+    def test_sample_count_clock_uses_the_authored_rate_and_covers_fractional_end(self):
+        self.file(self.models / "mod_01_honoka.bmarc")
+        self.file(self.motion / "mot_01_honoka_0550_SML.bmarc")
+        self.file(self.motion / "mot_01_honoka_0551_SML.bmarc")
+        clocks = self.file(self.root / "clocks.json", json.dumps({
+            "0550": {"start": 30, "audio_samples": 24_001, "audio_rate": 48_000},
+            "0551": {"start": 90, "audio_samples": 24_001, "audio_rate": 48_000},
+        }).encode())
+        status, output, _ = self.run_cli("--song-clocks", str(clocks), "--plan-only")
+        self.assertEqual(status, 1)
+        first, second = json.loads(output)["jobs"]
+        self.assertEqual((first["source_start"], first["source_end"]), (30, 61))
+        self.assertEqual(first["audio_duration"], 24_001 / 48_000)
+        self.assertIn("does not cover", second["reason"])
+        self.assertFalse(self.output.exists())
+        with patch.object(retarget, "retarget_file") as called:
+            status, _, _ = self.run_cli("--song-clocks", str(clocks))
+        self.assertEqual(status, 1)
+        called.assert_called_once()
+        self.assertEqual((called.call_args.kwargs["frame_start"], called.call_args.kwargs["frame_end"]), (30, 61))
+
+    def test_legacy_and_sample_count_clock_are_not_combined(self):
+        clocks = self.file(self.root / "clocks.json", b'{"0550":{"start":25,"end":100,"audio_rate":48000}}')
+        with self.assertRaisesRegex(ValueError, "inclusive raw end frame or exact audio sample count"):
+            batch._song_clocks(clocks)
+
+    def test_real_measured_clock_boundaries(self):
+        self.assertEqual(batch.audio_source_end(749, 5_313_601, 48_000, 60), 7392)
+        self.assertEqual(batch.audio_source_end(600, 5_540_153, 48_000, 60), 7526)
+        self.assertEqual(batch.audio_source_end(100, 24_000, 48_000, 60), 130)
+        self.assertEqual(batch.audio_source_end(100, 24_001, 48_000, 30), 116)
+
+    def test_bind_validation_rejects_wrong_performer_and_missing_active_tracks(self):
+        bones = {"Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"}
+        with self.assertRaisesRegex(ValueError, "same SIFAC cast"):
+            batch.check_motion_binding(bones, {"Head"}, take_name="mot_01_honoka_0550_SML",
+                                       model_name="mod_09_nico")
+        with self.assertRaisesRegex(ValueError, "does not contain authored tracks: LeftHandIndex1"):
+            batch.check_motion_binding(bones, {"Head", "LeftHandIndex1"}, take_name="mot_01_honoka_0550_SML",
+                                       model_name="mod_01_honoka")
+
     def test_plan_uses_cast_profiles_and_deduplicates_identical_originals(self):
         honoka = self.file(self.models / "a" / "mod_01_honoka.bmarc")
         self.file(self.models / "b" / "mod_01_honoka.bmarc")
@@ -140,11 +181,12 @@ class BatchTests(unittest.TestCase):
         rest = self.file(self.models / "mod_01_honoka.bmarc")
         motion = self.file(self.motion / "mot_01_honoka_0550_SML.bmarc")
         with patch.object(retarget, "retarget_file") as called:
-            status, _, _ = self.run_cli("--source-rest", str(rest), strict=False)
+            status, _, _ = self.run_cli("--source-rest", str(rest), "--source-world-shoulders", strict=False)
         self.assertEqual(status, 0)
         called.assert_called_once()
         self.assertEqual(called.call_args.args[0], motion)
         self.assertEqual(called.call_args.kwargs["source_rest"], rest)
+        self.assertFalse(called.call_args.kwargs["preserve_shoulder_bind"])
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 from sifac_bmarc import parse_bmarc
+from sifac_bmarc_batch import check_motion_binding
 from sifac_fbx_bpy import _M, _sample
 
 
@@ -38,18 +39,17 @@ def _read_archive(path):
     return parse_bmarc(path.read_bytes(), path.stem)
 
 
+def _ordered_keys(keys):
+    if all(keys[i - 1][0] < keys[i][0] for i in range(1, len(keys))):
+        return keys
+    return sorted(dict(keys).items())
+
+
 def _read_bmarc(path, rest_path, take):
-    motion = _read_archive(path)
+    motion = None if rest_path else _read_archive(path)
     model = _read_archive(rest_path).model if rest_path else motion.model
     if model is None or not model.bones:
         raise ValueError("Select the original SIFAC model BMARC with --source-rest for motion-only BMARC input.")
-    choices = [clip for clip in motion.animations if take is None or clip.name == take]
-    if len(choices) != 1:
-        raise ValueError("Select one skeletal take with --take. Available: " + ", ".join(a.name for a in motion.animations))
-    clip = choices[0]
-    if not isfinite(clip.fps) or clip.fps <= 0 or clip.end_frame <= 0:
-        raise ValueError("The source take has an invalid frame range or frame rate.")
-
     bind, indices, parents, local = {}, {}, {}, {}
     for bone in model.bones:
         name = _canonical(bone.name)
@@ -59,6 +59,18 @@ def _read_bmarc(path, rest_path, take):
         parents[bone.index] = bone.parent_index
         local[bone.index] = _M(bone.local_matrix)
         bind[name] = _M(bone.world_matrix)
+    del model
+
+    # A separate source rest may contain meshes and textures. Keep just its
+    # bind matrices in memory when reading the much larger motion key table.
+    if motion is None:
+        motion = _read_archive(path)
+    choices = [clip for clip in motion.animations if take is None or clip.name == take]
+    if len(choices) != 1:
+        raise ValueError("Select one skeletal take with --take. Available: " + ", ".join(a.name for a in motion.animations))
+    clip = choices[0]
+    if not isfinite(clip.fps) or clip.fps <= 0 or clip.end_frame <= 0:
+        raise ValueError("The source take has an invalid frame range or frame rate.")
 
     def depth(index):
         visited = set()
@@ -71,16 +83,17 @@ def _read_bmarc(path, rest_path, take):
 
     order = sorted(parents, key=depth)
     tracks = {}
-    for track in clip.tracks:
+    active_tracks = [track for track in clip.tracks if track.translation or track.rotation or track.scale]
+    if not active_tracks:
+        raise ValueError("The authored take has no active bone tracks.")
+    check_motion_binding(indices.keys(), {_canonical(track.bone_name) for track in active_tracks},
+                         take_name=clip.name, model_name=Path(rest_path).stem if rest_path else "")
+    for track in active_tracks:
         name = _canonical(track.bone_name)
-        if name not in indices:
-            continue
         joint = indices[name]
         if joint in tracks:
             raise ValueError(f"The source take repeats bone {name}.")
-        tracks[joint] = tuple(sorted(dict(keys).items()) for keys in (track.translation, track.rotation, track.scale))
-    if "Hips" not in indices or not tracks:
-        raise ValueError("The source take and original performer model do not have a shared rig.")
+        tracks[joint] = tuple(_ordered_keys(keys) for keys in (track.translation, track.rotation, track.scale))
     defaults = {joint: local[joint].decompose() for joint in tracks}
 
     def pose_at(frame):
