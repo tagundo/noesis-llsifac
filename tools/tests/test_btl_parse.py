@@ -30,6 +30,10 @@ class BTLBTests(unittest.TestCase):
             "preset_id": 75, "weight_percent": 99,
             "field_u8": 6, "field_u16": 24, "field_f32": 0.25,
         })
+        self.assertEqual(event["face_command"], {"kind": "preset", "values": {
+            "presetId": 75, "controlId": 99, "transitionIn": 6, "transitionOut": 24, "reserved": 0,
+            "playbackRate": .25,
+        }})
         self.assertEqual(report["tracks"][0]["cells"], [
             {"edge": 1, "event_offset": 0}, {"edge": 0, "event_offset": 0},
         ])
@@ -41,6 +45,33 @@ class BTLBTests(unittest.TestCase):
         self.assertNotIn("facial_fields", event)
         with self.assertRaisesRegex(ValueError, "requested kind"):
             btl_parse.parse_btlb(raw, "chara")
+
+    def test_typed_gaze_strength_and_tears_retain_raw_source_fields(self):
+        for opcode, payload, fields in (
+                (21, struct.pack("<BBBBI", 2, 44, 7, 3, 6),
+                 {"lookType": 2, "eyeFacialId": 44, "lookParamX": 7, "lookParamY": 3, "lookTarget": 6}),
+                (22, struct.pack("<II", 35, 100),
+                 {"eyeControlValue": 35, "eyeFacialId": 100, "eyeControlNormalizedValue": .35}),
+                (17, struct.pack("<f", .5), {"tearyStrength": .5}),
+                (49, struct.pack("<14f12s", *range(14), b"opaque"),
+                 {"eyeConfigValues": list(range(14)), "eyeConfigTail": b"opaque\0\0\0\0\0\0".hex()})):
+            with self.subTest(opcode=opcode):
+                raw = fixture("chara", payload, event_type=opcode)
+                event, = btl_parse.read_performer_timeline(raw, performer_id=1)["events"]
+                self.assertEqual(event["values"], fields)
+                self.assertEqual((event["sourceFrame"], event["sourceDuration"], event["payload"]),
+                                 (20, 60, payload.hex()))
+
+    def test_malformed_known_face_commands_remain_inspectable_but_cannot_bind(self):
+        for opcode, payload in ((21, b"\x00"), (17, struct.pack("<f", float("inf")))):
+            with self.subTest(opcode=opcode):
+                raw = fixture("chara", payload, event_type=opcode)
+                event, = btl_parse.parse_btlb(raw)["events"]
+                self.assertNotIn("face_command", event)
+                self.assertIn("face_command_error", event)
+                self.assertEqual(event["payload_hex"], payload.hex())
+                with self.assertRaisesRegex(ValueError, f"Invalid facial command {opcode} at frame 20"):
+                    btl_parse.read_performer_timeline(raw, performer_id=1)
 
     def test_invalid_cell_range_event_reference_and_edge(self):
         raw = fixture("stage", b"", event_type=50)

@@ -8,6 +8,8 @@ SIFAC (*Love Live! School idol festival After school aCtivity*, PS4/Arcade)
 > Batch + GUI front-end for QuickBMS that extracts SIFAC models / textures /
 > live(motion) data **in parallel**, with a Mac‑friendly double‑click launcher.
 
+SIFAS 원본 엔진으로 곡을 이식할 때는 [SIFAS MV 이식 가이드](SIFAS_MV_WORKFLOW.md)의 음원 기준, 네이티브 댄스 번들, 카메라·립싱크·표정 타임라인, 무대 검증 절차를 따릅니다.
+
 ---
 
 ## 왜 더 빠른가 (Why it's faster)

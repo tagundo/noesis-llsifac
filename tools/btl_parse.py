@@ -12,6 +12,14 @@ DESCRIPTOR = struct.Struct("<4I")
 CELL = struct.Struct("<2I")
 EVENT = struct.Struct("<IIHHI")
 FACIAL = struct.Struct("<IBBHf")
+FACE_COMMANDS = {
+    10: ("preset", struct.Struct("<IBBBBf"),
+         ("presetId", "controlId", "transitionIn", "transitionOut", "reserved", "playbackRate")),
+    17: ("tears", struct.Struct("<f"), ("tearyStrength",)),
+    21: ("gaze", struct.Struct("<BBBBI"), ("lookType", "eyeFacialId", "lookParamX", "lookParamY", "lookTarget")),
+    22: ("eyeStrength", struct.Struct("<II"), ("eyeControlValue", "eyeFacialId")),
+    49: ("eyeConfig", struct.Struct("<14f12s"), ()),
+}
 TERMINATOR = 0xFFFFFFFF
 MAX_FILE_BYTES = 8 * 1024 * 1024
 
@@ -58,6 +66,23 @@ def _descriptors(data, start, count, kind, cell_count):
     return tracks, terminator
 
 
+def _face_command(event, payload):
+    name, layout, fields = FACE_COMMANDS[event["type"]]
+    if len(payload) != layout.size:
+        event["face_command_error"] = f"invalid {name} payload size"
+        return
+    values = layout.unpack(payload)
+    if any(isinstance(value, float) and not math.isfinite(value) for value in values):
+        event["face_command_error"] = f"non-finite {name} payload value"
+        return
+    decoded = dict(zip(fields, values))
+    if name == "eyeStrength":
+        decoded["eyeControlNormalizedValue"] = decoded["eyeControlValue"] / 100
+    elif name == "eyeConfig":
+        decoded = {"eyeConfigValues": list(values[:-1]), "eyeConfigTail": values[-1].hex()}
+    event["face_command"] = {"kind": name, "values": decoded}
+
+
 def _events(data, start, end, count, kind):
     events, cursor = {}, start
     for _ in range(count):
@@ -72,11 +97,14 @@ def _events(data, start, end, count, kind):
             "offset": cursor - start, "start_frame": onset, "duration_frames": length,
             "type": event_type, "reserved": reserved, "payload_hex": payload.hex(),
         }
-        if kind == "chara" and event_type == 10 and payload_size == FACIAL.size:
-            preset, weight, field_u8, field_u16, field_f32 = FACIAL.unpack(payload)
-            if math.isfinite(field_f32):
+        if kind == "chara" and event_type in FACE_COMMANDS:
+            _face_command(event, payload)
+            if event_type == 10 and "face_command" in event:
+                # Keep the historical inspection fields for JSON consumers. Use
+                # face_command for the actual controller and transition fields.
+                preset, control_id, field_u8, field_u16, field_f32 = FACIAL.unpack(payload)
                 event["facial_fields"] = {
-                    "preset_id": preset, "weight_percent": weight,
+                    "preset_id": preset, "weight_percent": control_id,
                     "field_u8": field_u8, "field_u16": field_u16, "field_f32": field_f32,
                 }
         events[cursor - start] = event
@@ -140,6 +168,31 @@ def parse_btlb(data, kind="auto"):
         "event_count": event_count, "terminator": terminator,
         "tracks": tracks, "events": list(events.values()),
     }
+
+
+def read_performer_timeline(data, *, performer_id):
+    """Read one source performer in native binding order, with authored frame numbers."""
+    if type(performer_id) is not int or not 1 <= performer_id <= 99:
+        raise ValueError("Choose a valid SIFAC performer ID.")
+    report = parse_btlb(data, "chara")
+    tracks = [track for track in report["tracks"] if track["track_index"] == performer_id]
+    if len(tracks) != 1:
+        raise ValueError("The SIFAC facial timeline needs one track for the selected performer.")
+    events = {row["offset"]: (index, row) for index, row in enumerate(report["events"])}
+    selected = []
+    for cell in tracks[0]["cells"]:
+        if cell["edge"] == 0:
+            continue
+        index, event = events[cell["event_offset"]]
+        if "face_command_error" in event:
+            raise ValueError(f"Invalid facial command {event['type']} at frame {event['start_frame']}: "
+                             f"{event['face_command_error']}.")
+        row = {"index": index, "sourceFrame": event["start_frame"], "sourceDuration": event["duration_frames"],
+               "opcode": event["type"], "flags": event["reserved"], "payload": event["payload_hex"]}
+        if "face_command" in event:
+            row["values"] = event["face_command"]["values"]
+        selected.append(row)
+    return {"kind": 1, "id": performer_id, "events": selected}
 
 
 def main(argv=None):
