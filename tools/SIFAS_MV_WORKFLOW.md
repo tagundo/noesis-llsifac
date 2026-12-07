@@ -116,6 +116,9 @@ python3 tools/sifac_face_sync.py export --modtools ../SIFAS-MODDING-HELPING-TOOL
 수 있는 복호화한 SIFAS Timeline UnityFS입니다. `template_sha256`을
 추가하면 확인한 대상 템플릿과 바이트가 달라졌을 때 적용이 중단됩니다.
 카메라는 BSCAM에서 직접 가져오므로 컷을 가로지르는 보간을 피합니다.
+`CameraMotion`과 `CameraOffset`이 같은 메인 카메라에 연결된 템플릿은
+메인 모션을 교체하고 템플릿의 오프셋 트랙을 음소거합니다. 내보낸 파일을
+다시 읽어 오프셋 클립과 트랙 연결은 보존됐는지 확인합니다.
 기본 카메라 축과 FOV 설정은 0540·0550에 사용한 조합입니다. 다른 소스는
 영상과 대조하고 필요하면 `axes`, `forward`, `fov`, `aspect`,
 `meters_per_unit`을 명시합니다.

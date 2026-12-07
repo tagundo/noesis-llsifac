@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sifac_port_timeline import PLAN_SCHEMA, _parse_plan, _readback, _write
+from sifac_port_timeline import PLAN_SCHEMA, _native_camera, _parse_plan, _readback, _write
 
 
 def port_plan():
@@ -53,6 +53,34 @@ class TimelinePortTests(unittest.TestCase):
         after["gaze"]["events"] = []
         with self.assertRaisesRegex(ValueError, "missing native gaze cues"):
             _readback(before, after, None, [member])
+
+    def test_absolute_camera_disables_only_donor_offsets(self):
+        main = track("camera", "CameraMotion/Camera1")
+        offset = track("camera", "CameraOffset/Camera1")
+        for row in (main, offset):
+            row["binding"] = "/EntryPoint/Live/Cameras/MainCamera"
+        other = track("camera", "OtherCamera")
+        before = {row["id"]: row for row in (main, offset, other)}
+        self.assertEqual(_native_camera(list(before.values())), (main, [offset]))
+        self.assertEqual(_native_camera([main, other]), (main, []))
+
+        after = deepcopy(before)
+        after[main["id"]]["events"] = [{"duration": 2}]
+        result = {"native_track": main["id"], "native_shots": 1,
+                  "muted_native_offset_tracks": [offset["id"]]}
+        with self.assertRaisesRegex(ValueError, "muted donor camera offsets"):
+            _readback(before, after, result, [])
+        after[offset["id"]]["muted"] = True
+        self.assertEqual([change["id"] for change in _readback(before, after, result, [])],
+                         [main["id"], offset["id"]])
+        self.assertEqual(result["additional_active_camera_tracks"], [other["label"]])
+        after[offset["id"]]["events"] = []
+        with self.assertRaisesRegex(ValueError, "muted donor camera offsets"):
+            _readback(before, after, result, [])
+
+        other["binding"] = main["binding"]
+        with self.assertRaisesRegex(ValueError, "one bound main camera track"):
+            _native_camera(list(before.values()))
 
     def test_existing_output_is_preserved(self):
         with TemporaryDirectory() as root:

@@ -101,6 +101,20 @@ def _parse_plan(raw):
     return plan, _clock(plan["clock"]), members
 
 
+def _native_camera(tracks):
+    bound = [row for row in tracks if row["kind"] == "camera"
+             and (row.get("binding") or "").endswith("/Cameras/MainCamera")]
+    if len(bound) == 1:
+        return bound[0], []
+    main = [row for row in bound if row["label"].startswith("CameraMotion/")]
+    if len(main) == 1:
+        offsets = [row for row in bound if row is not main[0]]
+        if all(row["label"].startswith("CameraOffset/") and row["binding"] == main[0]["binding"]
+               for row in offsets):
+            return main[0], offsets
+    raise ValueError("This native timeline needs one bound main camera track.")
+
+
 def _camera(raw, name, spec, root, duration):
     from webtools.core import mv_studio_sifac_camera as camera
     from webtools.core import mv_studio_timeline as timeline
@@ -120,10 +134,14 @@ def _camera(raw, name, spec, root, duration):
     if duration - sum(shot["duration"] for shot in track["events"]) > 1 / 60 + 1e-7:
         raise ValueError("The BSCAM camera ends before the selected soundtrack window. Check the start frame and audio clock.")
     tracks = timeline.parse_timeline(raw, name)["tracks"]
-    native = camera.bind_native_track(source, tracks, track)
-    updated = timeline.export_timeline(raw, name, [native if row["id"] == native["id"] else row for row in tracks])
+    main, offsets = _native_camera(tracks)
+    native = camera.bind_native_track(source, [main], track)
+    replacements = {row["id"]: {**row, "muted": True} for row in offsets}
+    replacements[native["id"]] = native
+    updated = timeline.export_timeline(raw, name, [replacements.get(row["id"], row) for row in tracks])
     last = native["events"][-1]
     return updated, {"source": identity, "source_start_frame": start, "native_track": native["id"],
+                     "muted_native_offset_tracks": [row["id"] for row in offsets],
                      "native_shots": len(native["events"]), "end_seconds": last["start"] + last["duration"]}
 
 
@@ -195,6 +213,10 @@ def _readback(before, after, camera, members):
         shots = [clip for clip in after[track]["events"] if clip["duration"] > 0]
         if len(shots) != camera["native_shots"] or after[track].get("muted"):
             raise ValueError("The rebuilt Timeline is missing native camera shots.")
+        offsets = camera["muted_native_offset_tracks"]
+        if any(after[key] != {**before[key], "muted": True} for key in offsets):
+            raise ValueError("The rebuilt Timeline does not preserve the muted donor camera offsets.")
+        allowed.update(offsets)
         camera["additional_active_camera_tracks"] = [row["label"] for key, row in after.items()
                                                       if key != track and row["kind"] == "camera"
                                                       and not row.get("muted")
