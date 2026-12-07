@@ -30,7 +30,7 @@ is the standard format used across the 3D industry.
 > **without Noesis and without compiling anything** on most setups. The older
 > Noesis-plugin route still works and is described further down.
 
-To port an MV into the original SIFAS engine, use the [SIFAS MV workflow](tools/SIFAS_MV_WORKFLOW.md) for native dance bundles, camera cuts, lip sync, facial cues, and stage verification.
+To port an MV into the original SIFAS engine, use the [SIFAS MV workflow](tools/SIFAS_MV_WORKFLOW.md) for native dance bundles, camera cuts, lip sync, facial cues, and performer lighting.
 
 ---
 

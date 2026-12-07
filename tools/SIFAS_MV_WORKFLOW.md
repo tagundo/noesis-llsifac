@@ -165,7 +165,36 @@ python3 tools/sifac_port_timeline.py --modtools ../SIFAS-MODDING-HELPING-TOOLS \
 클립 슬롯이 있어야 합니다. 대상 얼굴 부품이나 본에서 포즈를 지원하는지도
 미리 확인합니다. 도구의 처리 범위를 넘는 큐는 `unmapped`에 남습니다.
 
-## 5. 무대와 패키지를 원본 엔진에서 검증하기
+## 5. 출연자 조명 연결하기
+
+새 팩을 조립할 때 `build_mv_song_pack.py`에 원본 `--stage-pac`과 실제
+음원 `--duration`을 넘깁니다. 가져온 무대의 출연자 조명을 읽고, SIFAS
+템플릿의 림라이트와 스포트라이트 트랙을 재생 그래프에서 분리합니다.
+최고 그래픽에서는 게임이 템플릿 트랙의 `m_Muted`를 다시 계산하므로
+트랙 연결을 끊어야 합니다. [Elichika 조명 도구](https://github.com/tagundo/elichika/tree/codex/sifac-stock-color-lighting-workflow/qa/native-mv/server)
+
+이미 조립한 Timeline의 조명과 의상 번들만 다시 만들려면 같은 음원
+계획과 출연자별 순정 Android UnityFS를 사용합니다.
+
+```bash
+python3 tools/sifac_port_lighting.py --elichika ../elichika --modtools ../SIFAS-MODDING-HELPING-TOOLS \
+  --live-id 93001 --clock-plan port.json --stage-pac st001.pac --timeline timeline.unity3d \
+  --member 1 1 400012002 honoka-stock.unity3d \
+  --member-wrapper member-wrapper.unity3d --member-main member-main.unity3d --output native-lighting
+```
+
+실제 출연자마다 `--member`에 네이티브 슬롯, 멤버 ID, 순정 의상 ID와
+모델을 지정합니다. 원본 방향광과 환경광은 순정 `AS/Member`의 Main에
+합성합니다. 텍스처·재질 값, 홍조·MatCap·발광 처리, Outline·Depth 패스는
+유지하고 네이티브 타임라인의 RGB 배율은 중립으로 맞춥니다. 0540 R27과
+0550에서 사용한 경로입니다. `receipt.json`은 실제로 연결한 방향광과
+처리 의미를 확인하지 못한 보조 색상 레코드를 기록합니다.
+
+Elichika 3D 무대에서 의상을 자유롭게 바꿀 경우에는 `--shared-directional`로
+무대에 공통 셰이더를 연결할 수 있습니다. 일반 SIFAS에 패키지만 설치하는
+기본 경로의 방향광은 팩에서 준비한 오리지널 덱 의상에 들어갑니다.
+
+## 6. 무대와 패키지를 원본 엔진에서 검증하기
 
 - `sifac_stage_audit.py` 또는 위 계획의 `stage`가 원본 큐 프레임,
   그룹 선택 명령의 확인된 필드, 미해석 페이로드, 입력 파일 해시를
@@ -183,7 +212,9 @@ python3 tools/sifac_port_timeline.py --modtools ../SIFAS-MODDING-HELPING-TOOLS \
   연결하되, 무대용 발광 재질을 피부·머리 쪽에 적용하거나 얼굴의 기존
   그림자 효과를 덮지 않습니다. 원본 엔진의 3D 모델 보기, 무대에서의
   중립 조명, 실제 장면을 같은 의상·카메라로 대조합니다. 모델과 소품
-  밝기, 털의 컬링, 눈·입·시선, 의상 교체를 확인합니다.
+  밝기, 털의 컬링, 눈·입·시선, 의상 교체를 확인합니다. 피부나 옷이
+  탁해지거나 윤곽이 과하게 빛나면 얼굴 확대와 전신에서 같은 프레임을
+  잡고 사용 중인 셰이더, TintColor와 림라이트 세기를 함께 읽습니다.
 - 같은 네이티브 Timeline과 애셋을 Elichika 3D 무대와 일반 SIFAS에서
   사용해 확인합니다. 새 설치와 기존 MV 덮어쓰기를 둘 다 검사하고, 곡
   선택 화면에서 일반 MV를 시작해 무대·댄스·카메라·음원이 자연 종료까지
