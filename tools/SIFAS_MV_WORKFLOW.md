@@ -152,6 +152,13 @@ MAD, 셰이더도 `stage.assets`에 추가할 수 있습니다. `gimmicks`,
 원본 파일을 지정하는 데도 쓸 수 있습니다. `stage.props`에는 원본
 소품 파일을 지정합니다.
 
+`receipt.json`의 `source_scene_requirements`에서 무대 자체의 자산과
+곡이 무대에 보내는 타임라인 명령을 각각 확인할 수 있습니다. GMK의
+이름을 원본 BML 노드와 BMA 모션에 대조하고, EFX와 BTX 경로, 모션의
+원본 프레임 속도와 끝 프레임을 기록합니다. LGT의 안개·확산·피사계
+심도에 필요한 기능도 여기에 표시됩니다. 실제 적용 여부는 SIFAS
+원본 엔진에서 재생해 확인해야 합니다.
+
 ```bash
 python3 tools/sifac_port_timeline.py --modtools ../SIFAS-MODDING-HELPING-TOOLS \
   --plan port.json --timeline stock-timeline.unity3d --output rebuilt-timeline

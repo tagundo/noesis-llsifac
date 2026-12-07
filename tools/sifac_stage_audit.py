@@ -9,6 +9,7 @@ from pathlib import Path
 from struct import error as StructError, pack, unpack
 
 from btl_parse import MAX_FILE_BYTES, parse_btlb
+from sifac_stage_contract import stage_contract
 from sifac_stage_resources import inspect_inputs, link_gimmicks
 
 
@@ -211,6 +212,11 @@ def audit_stage(timeline=None, *, gimmicks=None, lighting=None, laser=None, prop
         laser_controls = _decode_control("laser", inputs["laser"], raw, laser_decoder, issues)
         if laser_controls is not None:
             report["source_laser_controls"] = laser_controls
+    if (track_report is not None or assets or archives or inputs["props"]
+            or any(inputs[key] is not None for key in ("gimmicks", "lighting", "laser"))):
+        report["source_scene_requirements"] = stage_contract(
+            inputs, resources, track_report, report.get("source_post_profile"),
+            report.get("source_gimmick_links"), report.get("source_laser_controls"))
     return report
 
 

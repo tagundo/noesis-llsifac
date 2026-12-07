@@ -16,7 +16,7 @@ from sifac_stage_audit import SCHEMA, audit_stage
 from test_native import build_arc, make_cmp
 
 
-def stage_timeline(group_payload=b"\x02\0\0\0"):
+def stage_timeline(group_payload=b"\x02\0\0\0", share_ordinary_event=False):
     source = b"data/live/0123/timeline/stage/scene_stage_0123_00.btl\0"
     rows = []
     offsets = []
@@ -28,10 +28,12 @@ def stage_timeline(group_payload=b"\x02\0\0\0"):
         rows.append(data)
         offsets.append(offset)
         offset += len(data)
-    descriptors = DESCRIPTOR.pack(3, 1, 4, 0) + DESCRIPTOR.pack(3, 2, 2, 4 * CELL.size)
-    cells = b"".join(CELL.pack(edge, offset) for offset in offsets for edge in (1, 0))
+    secondary_cells = 4 if share_ordinary_event else 2
+    descriptors = DESCRIPTOR.pack(3, 1, 4, 0) + DESCRIPTOR.pack(3, 2, secondary_cells, 4 * CELL.size)
+    cell_offsets = offsets + offsets[:1] if share_ordinary_event else offsets
+    cells = b"".join(CELL.pack(edge, offset) for offset in cell_offsets for edge in (1, 0))
     table = descriptors + cells + b"".join(rows)
-    header = HEADER.pack(b"BTL\0", 2, 6, 3, 1, HEADER.size + len(table) - 20)
+    header = HEADER.pack(b"BTL\0", 2, len(cell_offsets) * 2, 3, 1, HEADER.size + len(table) - 20)
     return header + table + source
 
 
@@ -88,6 +90,19 @@ def _material():
     for offset, name in ((0x100, b"Material"), (0x110, b"ll3model-stage"), (0x120, b"star"), (0x130, b"DiffuseMap")):
         raw[offset:offset + len(name)] = name
     return bytes(raw)
+
+
+def _animated_stage_members():
+    model = bytearray(0x60)
+    model[:4] = b"BML\0"
+    pack_into("<4sIIQQ", model, 28, b"NODE", 16, 0, 72, 85)
+    model[72:84] = b"monitor_root"
+    model[85:90] = b"stage"
+    animation = bytearray(24)
+    animation[:4] = b"ANHD"
+    pack_into("<ff", animation, 16, 30, 480)
+    return [("mdl", "static.bmarc", b"BMAR104\0" + build_arc([("BML", "view", model)])),
+            ("anm", "screen_move.bmarc", b"BMAR104\0" + build_arc([("BMA", "animation", animation)]))]
 
 
 class StageAuditTests(unittest.TestCase):
@@ -188,16 +203,18 @@ class StageAuditTests(unittest.TestCase):
         control_bundle = build_arc([("", "gimmick_data.gmk", gmk), ("", "light_data.lgt", b"BLBN")])
         archive = build_arc([("acc", "data", make_cmp(control_bundle)), ("efx", "ef_031_example", effect),
                              ("", "material.mad", _material()),
-                             ("tex", "label", texture), ("SARC", "native", build_arc([("bin", "shader", b"GCN")]))])
+                             ("tex", "label", texture), ("SARC", "native", build_arc([("bin", "shader", b"GCN")])),
+                             *_animated_stage_members()])
 
         def gimmick_decoder(raw):
             self.assertEqual(raw, gmk)
-            return [{"kind": 6, "name": "screen", "unknownIds": [-1, 2, -1]}]
+            return [{"kind": 6, "name": "screen", "unknownIds": [-1, 2, -1],
+                     "attachment": "monitor_root", "clip": "screen_move"}]
 
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "stage.pac").write_bytes(archive)
-            (root / "timeline.btlb").write_bytes(stage_timeline())
+            (root / "timeline.btlb").write_bytes(stage_timeline(share_ordinary_event=True))
             (root / "alternative.btx").write_bytes(_texture(0x90))
             (root / "ef_032_unknown.efx").write_bytes(b"unsupported particle")
             (root / "ef_033_dangling.efx").write_bytes(_effect(1))
@@ -218,6 +235,25 @@ class StageAuditTests(unittest.TestCase):
         descriptor, = links["descriptors"]
         self.assertEqual(descriptor["effectRegistryId"], 31)
         self.assertEqual(descriptor["effectAsset"]["status"], "resolved")
+        contract = report["source_scene_requirements"]
+        self.assertEqual(contract["nativePlaybackEvidence"], "unverified")
+        self.assertEqual(contract["scene"]["post"],
+                         [{"sourceSection": "fogData", "requiredCapabilities": ["stage_material_fog"]}])
+        self.assertEqual(contract["scene"]["controls"]["gimmicks"]["sha256"], sha256(gmk).hexdigest())
+        attached, = contract["scene"]["attachments"]
+        self.assertEqual(attached["take"]["status"], "resolved")
+        take, = attached["take"]["candidates"]
+        self.assertEqual((take["take"], take["fps"], take["endFrame"]), ("screen_move", 30, 480))
+        self.assertEqual(attached["attachment"]["status"], "resolved")
+        self.assertEqual(attached["attachment"]["candidates"][0]["parent"], "stage")
+        self.assertEqual(contract["scenario"]["ordinaryCueLinks"], links["ordinaryCueLinks"])
+        self.assertEqual(contract["scenario"]["tracks"][0]["commands"], [
+            {"opcode": 50, "sourceBinding": "unmapped", "count": 1},
+            {"opcode": 299, "sourceBinding": "resolved", "count": 1},
+        ])
+        self.assertEqual(contract["scenario"]["tracks"][1]["commands"], [
+            {"opcode": 299, "sourceBinding": "unmapped", "count": 2},
+        ])
         particle, = report["source_assets"]["effects"]
         self.assertEqual(particle["emitters"][0]["name"], "エミッタ")
         self.assertEqual(particle["emitters"][0]["textureSlots"][0]["resource"], "Star")

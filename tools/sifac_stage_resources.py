@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from hashlib import sha256
+from math import isfinite
 from mmap import ACCESS_READ, mmap
 import re
 from pathlib import Path
@@ -147,6 +148,35 @@ def _material(data):
     return {"shaders": programs, "materialBindings": bindings}
 
 
+def _model_nodes(data):
+    """Read authored BML NODE names without loading the mesh or textures."""
+    nodes, offset = [], 28
+    while offset + 12 <= len(data) and data[offset:offset + 4] != b"\0\0\0\0":
+        tag, size = unpack_from("<4sI", data, offset)
+        start = offset + 12
+        end = start + size
+        if end > len(data):
+            raise ValueError("Invalid source BML section length.")
+        if tag == b"NODE":
+            if size < 16 or len(nodes) >= _MAX_MEMBERS:
+                raise ValueError("Invalid source BML node table.")
+            name, parent = unpack_from("<QQ", data, start)
+            if parent >= len(data):
+                raise ValueError("Invalid source BML parent name offset.")
+            nodes.append({"name": _name(data, name), "parent": _name(data, parent) if parent and data[parent] else None})
+        offset = (end + 3) & ~3
+    return nodes
+
+
+def _take(data, name):
+    if len(data) < 24:
+        raise ValueError("Truncated source animation header.")
+    fps, end = unpack_from("<ff", data, 16)
+    if not all(map(isfinite, (fps, end))) or fps < 0 or end < 0:
+        raise ValueError("Invalid source animation clock.")
+    return {"take": Path(name).stem, "fps": fps, "endFrame": end}
+
+
 def _decode(data):
     tag, packed, size = unpack_from("<4sII", data, 4)
     if not 0 < packed <= len(data) - 16 or not 0 < size <= _MAX_ASSET_BYTES:
@@ -166,7 +196,7 @@ def _stem(name):
     return Path(name.replace("\\", "/")).stem.casefold()
 
 
-def _binding(candidates):
+def asset_binding(candidates):
     # A repeated byte-identical member is a single possible binary, even when it
     # occurs in multiple original resource packs. Distinct hashes are ambiguous.
     matches = list(dict.fromkeys(item["sha256"] for item in candidates))
@@ -176,7 +206,8 @@ def _binding(candidates):
 
 def inspect_inputs(assets, archives, issues):
     """Return resources and decoded-control bytes, following bounded archive members."""
-    report = {"archives": [], "files": [], "effects": [], "textures": [], "materials": [], "shaderFiles": [], "unread": []}
+    report = {key: [] for key in ("archives", "files", "models", "takes", "effects", "textures", "materials",
+                                  "shaderFiles", "unread")}
     controls = defaultdict(list)
     assets, archives = tuple(map(Path, assets)), tuple(map(Path, archives))
     archive_paths = set(archives)
@@ -224,7 +255,7 @@ def inspect_inputs(assets, archives, issues):
             return
         if shader_file and tag not in (b"btx\0", b"mad\0"):
             return
-        child_or_file = identity(path.name, data, names) if (tag in (b"btx\0", b"mad\0")
+        child_or_file = identity(path.name, data, names) if (tag in (b"btx\0", b"mad\0", b"BML\0", b"ANHD")
                             or suffix in _SHADER_EXTENSIONS | {".efx", ".efxa", ".btx", ".mad", ".gmk", ".lgt", ".lsb"}
                             or not names) else None
         if child_or_file is None:
@@ -237,6 +268,12 @@ def inspect_inputs(assets, archives, issues):
             report["textures"].append({**child_or_file, **_texture(data)})
         elif tag == b"mad\0" or suffix == ".mad":
             report["materials"].append({**child_or_file, **_material(data)})
+        elif tag == b"BML\0":
+            report["models"].append({**child_or_file, "nodes": _model_nodes(data)})
+        elif tag == b"ANHD":
+            take_name = next((parent for parent in reversed((path.name, *names))
+                              if Path(parent).suffix.casefold() == ".bmarc"), name)
+            report["takes"].append({**child_or_file, **_take(data, take_name)})
         elif suffix == ".efx":
             match = _EFFECT_FILE.match(_stem(name))
             row = {**child_or_file, "registryId": int(match[1]) if match else None}
@@ -270,7 +307,7 @@ def inspect_inputs(assets, archives, issues):
             textures[alias].append({key: row[key] for key in ("name", "sha256", "memberPath") if key in row})
     for effect in report["effects"]:
         for resource in effect.get("textures", []):
-            resource["asset"] = _binding(textures[_stem(resource["name"])])
+            resource["asset"] = asset_binding(textures[_stem(resource["name"])])
         emitters = list(effect.get("emitters", []))
         while emitters:
             emitter = emitters.pop()
@@ -285,7 +322,7 @@ def inspect_inputs(assets, archives, issues):
         for shader in material["shaders"]:
             for slot in shader["textures"]:
                 if slot["file"]:
-                    slot["asset"] = _binding(textures[_stem(slot["file"])])
+                    slot["asset"] = asset_binding(textures[_stem(slot["file"])])
     return report, controls
 
 
@@ -313,7 +350,7 @@ def link_gimmicks(raw, descriptors, timeline, resources):
         if row["kind"] in (4, 6):
             decoded = row.get("particleEffect", {}).get("resourceIndex")
             value = decoded if type(decoded) is int else _uint(raw, choices[0][0] + ordinal * 0x70 + 0x58)
-            row.update(effectRegistryId=value, effectAsset=_binding(effect_assets[value]))
+            row.update(effectRegistryId=value, effectAsset=asset_binding(effect_assets[value]))
         rows.append(row)
     cues = [{**cue, "descriptorOrdinals": groups[cue["group"]],
              "descriptorStatus": "resolved" if groups[cue["group"]] else "missing"}
