@@ -760,6 +760,19 @@ def _trim_frame_range(first, last, fps, song_length, mode):
     return first + cut_front, last - (overflow - cut_front)
 
 
+def _stage_position_curves(tbl, full_path, hip_positions):
+    """Drive the stock stage root and pelvis using their separate translation lanes."""
+    hip_parent, _, hip_rest = tbl["Hips_Position"]
+    neutral = (0., 0., 0., 1.), (0., 0., 0.)
+    if (hip_parent != "Move" or tbl.get("Move") != ("Reference", *neutral)
+            or tbl.get("Reference", (None, None, None))[1:] != neutral):
+        raise ValueError("Source stage placement needs the stock SIFAS Reference/Move/Hips_Position rig.")
+    rest_x, _, rest_z = hip_rest
+    move = [(x - rest_x, 0., z - rest_z) for x, _, z in hip_positions]
+    pelvis = [(rest_x, y, rest_z) for _, y, _ in hip_positions]
+    return [(full_path("Move"), move), (full_path("Hips_Position"), pelvis)]
+
+
 def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   prefab=None, skeleton_json=None,
                   frame_start=None, frame_end=None, step=1,
@@ -767,9 +780,12 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   smooth=0, formats=("anim",), target_model=None,
                   song_length=None, verbose=True, source_rest=None, take=None,
                   bundle_template=None, bundle_target=None, *, trim_mode="front",
-                  audio_samples=None, audio_rate=None, preserve_shoulder_bind=True):
+                  audio_samples=None, audio_rate=None, preserve_shoulder_bind=True,
+                  source_stage_placement=False):
     formats = _output_formats(formats, bundle_template, bundle_target)
     use_audio_clock = audio_samples is not None or audio_rate is not None
+    if source_stage_placement and not root_motion:
+        raise ValueError("Source stage placement requires Hips translation.")
     if use_audio_clock and (frame_end is not None or song_length is not None):
         raise ValueError("Use the exact audio clock or manual motion trimming.")
     out_base = os.path.splitext(str(out_anim))[0]
@@ -839,8 +855,9 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     if worst > 1.0:
         print("[warn] rest round-trip error is high (%.3f deg) -- check the skeleton." % worst)
 
-    G3 = _B().to_3x3() @ source.to_unity
-    Binv3 = _B().to_3x3().inverted()
+    B3 = _B().to_3x3()
+    G3 = B3 @ source.to_unity
+    Binv3 = B3.inverted()
     evaluate_pose = pose_calibration(source.bind, target_bind, G3, preserve_shoulder_bind=preserve_shoulder_bind)
     target_rest = {name: matrix.to_quaternion().to_matrix() for name, matrix in target_bind.items()}
     if verbose:
@@ -856,6 +873,8 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
     # Unity space, dropped into Hips_Position's local frame (height-scaled).
     hp = "Hips_Position"
     do_root = (root_motion and hp in tbl and "Hips" in source.bind)
+    if source_stage_placement and not do_root:
+        raise ValueError("Source stage placement needs both the target Hips_Position and original Hips.")
     if do_root:
         hp_parent = tbl[hp][0]
         hp_rest = Vector(tbl[hp][2])
@@ -877,6 +896,10 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
             if sifac_size > 1e-6:
                 rscale = sifas_size / sifac_size
         baseline = None
+        if source_stage_placement:
+            source_to_unity = Binv3 @ G3
+            source_rest_y = (source_to_unity @ source.bind["Hips"].translation).y
+            target_rest_hips = Binv3 @ target_bind["Hips"].translation
         hp_pos = []
         root_delta = []  # per-frame prefab-space Vector, for DCC bakes
 
@@ -908,10 +931,20 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
             rot_seq[n].append((q.x, q.y, q.z, q.w))
         if do_root:
             w = pose["Hips"].translation
-            if baseline is None:
-                baseline = w.copy()
-            d_prefab = G3 @ ((w - baseline) * rscale)   # prefab (Blender) space
-            d_unity = Binv3 @ d_prefab
+            if source_stage_placement:
+                authored = source_to_unity @ w
+                # Preserve the shared stage plane for all members. Use the
+                # rig height ratio only for displacement relative to the
+                # source rest height, including a crouch at the cut-in.
+                d_unity = Vector((authored.x - target_rest_hips.x,
+                                  (authored.y - source_rest_y) * rscale,
+                                  authored.z - target_rest_hips.z))
+                d_prefab = B3 @ d_unity
+            else:
+                if baseline is None:
+                    baseline = w.copy()
+                d_prefab = G3 @ ((w - baseline) * rscale)
+                d_unity = Binv3 @ d_prefab
             local = hp_rest + (hp_par_rot.inverted() @ d_unity)
             hp_pos.append((local.x, local.y, local.z))
             root_delta.append(d_prefab)
@@ -940,7 +973,9 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   % (len(roll_curves), twist_strength,
                      ", ".join(p.split("/")[-1] for p, _ in roll_curves)))
     pos_curves = []
-    if do_root:
+    if source_stage_placement:
+        pos_curves = _stage_position_curves(tbl, full_path, hp_pos)
+    elif do_root:
         pos_curves.append((full_path(hp), hp_pos))
 
     clip_name = clip_name or Path(sifac_fbx).stem
@@ -1040,6 +1075,7 @@ def _run_bmarc_batch(args, formats):
                           twist_strength=args.twist_strength, smooth=args.smooth, formats=job["formats"],
                           target_model=options.get("target_model"), song_length=args.song_length,
                           trim_mode=args.trim_mode, preserve_shoulder_bind=not args.source_world_shoulders,
+                          source_stage_placement=args.source_stage_placement,
                           source_rest=options["source_rest"], take=job["take"],
                           bundle_template=options.get("bundle_template"), bundle_target=options.get("bundle_target"))
         except Exception as exc:  # Other actors can still finish the batch.
@@ -1077,6 +1113,8 @@ def main():
                     help="sample rate of that soundtrack; derives the inclusive motion end at the authored frame rate")
     ap.add_argument("--step", type=int, default=1, help="frame step (decimate)")
     ap.add_argument("--no-root-motion", action="store_true", help="skip Hips translation")
+    ap.add_argument("--source-stage-placement", action="store_true",
+                    help="retain each source performer's position on the shared source stage")
     ap.add_argument("--no-twist-bones", action="store_true",
                     help="skip driving the roll/twist bones (ArmRoll/ForeArmRoll); "
                          "leaving them at rest can pinch the shoulder/elbow skin")
@@ -1174,7 +1212,8 @@ def main():
                               song_length=args.song_length, trim_mode=args.trim_mode,
                               source_rest=source_rest, take=args.take,
                               bundle_template=args.bundle_template, bundle_target=args.bundle_target,
-                              preserve_shoulder_bind=not args.source_world_shoulders)
+                              preserve_shoulder_bind=not args.source_world_shoulders,
+                              source_stage_placement=args.source_stage_placement)
             except Exception as e:  # keep going through the batch
                 print("[fail] %s: %s" % (fb.name, e))
                 failures += 1
@@ -1194,7 +1233,8 @@ def main():
                   source_rest=args.source_rest, take=args.take,
                   bundle_template=args.bundle_template, bundle_target=args.bundle_target,
                   audio_samples=args.audio_samples, audio_rate=args.audio_rate,
-                  preserve_shoulder_bind=not args.source_world_shoulders)
+                  preserve_shoulder_bind=not args.source_world_shoulders,
+                  source_stage_placement=args.source_stage_placement)
     return 0
 
 
