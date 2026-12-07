@@ -51,6 +51,9 @@ blender -b --python tools/sifac_anim_retarget.py -- \
 프레임 범위를 먼저 검사합니다. `--song-clocks`는 예를 들어
 `{"0550":{"start":600,"audio_samples":5090015,"audio_rate":44100}}`입니다.
 시간 계산 결과가 프레임 사이에 있으면 보간에 필요한 다음 키까지 내보냅니다.
+0340 우미 동작의 `Umi_mode_mof_root`는 원본 리그의
+`Umi_model_mof_root`에 연결합니다. 이름을 해석한 뒤 같은 본에 여러
+트랙이 겹치면 검사에서 중단합니다.
 
 FBX는 편집과 교차 검사용으로도 내보낼 수 있습니다. 게임용으로는 BMARC에서
 직접 Unity 번들을 굽고, 저장한 번들의 경로 해시와 샘플을 재검사합니다.

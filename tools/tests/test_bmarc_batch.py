@@ -19,11 +19,23 @@ import sifac_bmarc_batch as batch
 def parse_fixture(raw, stem):
     if stem.casefold().startswith("mod_"):
         names = ["Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"]
+        if stem == "mod_04_umi":
+            names.append("Umi_model_mof_root")
+            if raw == b"duplicate bind":
+                names.append("Umi_mode_mof_root")
         return SimpleNamespace(model=SimpleNamespace(bones=[SimpleNamespace(name=name) for name in names]))
-    track = SimpleNamespace(bone_name="LeftHand", translation=[], rotation=[(0, 0)], scale=[])
+    names = ["LeftHand"]
+    if stem.startswith("mot_04_umi_0340_"):
+        if raw == b"unknown track":
+            names.append("Umi_mode_mof_roo")
+        else:
+            names.append("Umi_mode_mof_root")
+            if raw == b"duplicate track":
+                names.append("Umi_model_mof_root")
+    tracks = [SimpleNamespace(bone_name=name, translation=[], rotation=[(0, 0)], scale=[]) for name in names]
     if raw == b"wrong actor":
         stem = "mot_09_nico_0550_MTH"
-    clip = SimpleNamespace(name=stem, fps=60., end_frame=120, tracks=[track])
+    clip = SimpleNamespace(name=stem, fps=60., end_frame=120, tracks=tracks)
     return SimpleNamespace(model=None, animations=[clip])
 
 
@@ -111,6 +123,27 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not contain authored tracks: LeftHandIndex1"):
             batch.check_motion_binding(bones, {"Head", "LeftHandIndex1"}, take_name="mot_01_honoka_0550_SML",
                                        model_name="mod_01_honoka")
+
+    def test_authored_umi_typo_binds_and_keeps_unknown_and_duplicate_tracks_strict(self):
+        model = self.file(self.models / "mod_04_umi.bmarc")
+        motion = self.file(self.motion / "mot_04_umi_0340_SST.bmarc")
+        status, output, _ = self.run_cli("--plan-only")
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output)["jobs"][0]["bound_tracks"], 2)
+
+        for contents, reason in ((b"unknown track", "does not contain authored tracks: Umi_mode_mof_roo"),
+                                 (b"duplicate track", "repeats a bone name")):
+            with self.subTest(contents=contents):
+                motion.write_bytes(contents)
+                status, output, _ = self.run_cli("--plan-only")
+                self.assertEqual(status, 1)
+                self.assertIn(reason, json.loads(output)["jobs"][0]["reason"])
+
+        motion.write_bytes(b"fixture")
+        model.write_bytes(b"duplicate bind")
+        status, output, _ = self.run_cli("--plan-only")
+        self.assertEqual(status, 1)
+        self.assertIn("duplicate bone names", json.loads(output)["jobs"][0]["reason"])
 
     def test_plan_uses_cast_profiles_and_deduplicates_identical_originals(self):
         honoka = self.file(self.models / "a" / "mod_01_honoka.bmarc")

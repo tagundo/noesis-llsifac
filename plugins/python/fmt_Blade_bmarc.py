@@ -785,6 +785,9 @@ class Bma:
         unkCount = bs.readUShort()
         unk = bs.readUInt()
         bs.seek(boneOff, NOESEEK_ABS)
+        seenUmiMofName = None
+        umiMofRoot = "Umi_model_mof_root"
+        umiMofTypo = "Umi_mode_mof_root"
         for i in range(boneCount):
             name = getOffString(bs, bs.readUInt64())
             if name.startswith("Bip001_"):
@@ -793,10 +796,20 @@ class Bma:
             animHash = bs.readUInt()
             dataCount = bs.readUShort()
             facialId = bs.readUShort()
-            if name in self.boneDict:
+            if name in (umiMofRoot, umiMofTypo):
+                roots = [root for root in (umiMofRoot, umiMofTypo) if root in self.boneDict]
+                if len(roots) == 2:
+                    raise ValueError("The source model repeats bone " + umiMofRoot)
+                if roots:
+                    if seenUmiMofName is not None and seenUmiMofName != name:
+                        raise ValueError("The source take repeats bone " + umiMofRoot)
+                    seenUmiMofName = name
+                    name = roots[0]
+            boneIndex = self.boneDict.get(name)
+            if boneIndex is not None:
                 pos = bs.tell()
                 bs.seek(animDataOff, NOESEEK_ABS)
-                kfBone = NoeKeyFramedBone(self.boneDict[name])
+                kfBone = NoeKeyFramedBone(boneIndex)
                 self.readAnimData(bs, kfBone, dataCount)
                 self.kfBoneList.append(kfBone)
                 bs.seek(pos, NOESEEK_ABS)

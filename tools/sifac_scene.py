@@ -18,6 +18,21 @@ from typing import Dict, List, Optional, Set, Tuple
 from sifac_mathutil import Mat4, Quat, Vec3
 
 
+_BONE_ALIASES = {
+    "LeftToebase_": "LeftToeBase",
+    "L_Toe0Nub": "LeftToeBase_End",
+    "R_Toe0Nub": "RightToeBase_End",
+    "HeadNub": "Head_End",
+    # The authored Umi take for 0340 omits the final 'l' in 'model'.
+    "Umi_mode_mof_root": "Umi_model_mof_root",
+}
+
+
+def canonical_bone_name(name):
+    """Use a shared lookup name without changing names in the source data."""
+    return _BONE_ALIASES.get(name, name)
+
+
 @dataclass
 class Bone:
     index: int

@@ -11,10 +11,9 @@ from mathutils import Matrix, Quaternion, Vector
 from sifac_bmarc import parse_bmarc
 from sifac_bmarc_batch import check_motion_binding
 from sifac_fbx_bpy import _M, _sample
+from sifac_scene import canonical_bone_name
 
 
-_ALIASES = {"LeftToebase_": "LeftToeBase", "L_Toe0Nub": "LeftToeBase_End",
-            "R_Toe0Nub": "RightToeBase_End", "HeadNub": "Head_End"}
 SUFFIXES = {".bmarc", ".fbx"}
 _TO_UNITY = Matrix.Diagonal((1, 1, -1))
 _Y_UP_TO_BLENDER = Matrix.Rotation(pi / 2, 3, "X")
@@ -28,10 +27,6 @@ class MotionSource:
     stop: float
     fps: float
     to_unity: Matrix
-
-
-def _canonical(name):
-    return _ALIASES.get(name, name)
 
 
 def _read_archive(path):
@@ -52,7 +47,7 @@ def _read_bmarc(path, rest_path, take):
         raise ValueError("Select the original SIFAC model BMARC with --source-rest for motion-only BMARC input.")
     bind, indices, parents, local = {}, {}, {}, {}
     for bone in model.bones:
-        name = _canonical(bone.name)
+        name = canonical_bone_name(bone.name)
         if name in indices or bone.index in parents:
             raise ValueError(f"The source model repeats bone {name}.")
         indices[name] = bone.index
@@ -86,10 +81,10 @@ def _read_bmarc(path, rest_path, take):
     active_tracks = [track for track in clip.tracks if track.translation or track.rotation or track.scale]
     if not active_tracks:
         raise ValueError("The authored take has no active bone tracks.")
-    check_motion_binding(indices.keys(), {_canonical(track.bone_name) for track in active_tracks},
+    check_motion_binding(indices.keys(), {canonical_bone_name(track.bone_name) for track in active_tracks},
                          take_name=clip.name, model_name=Path(rest_path).stem if rest_path else "")
     for track in active_tracks:
-        name = _canonical(track.bone_name)
+        name = canonical_bone_name(track.bone_name)
         joint = indices[name]
         if joint in tracks:
             raise ValueError(f"The source take repeats bone {name}.")
@@ -125,7 +120,7 @@ def _load_fbx(path, *, animated):
         raise ValueError(f"Expected one SIFAC performer armature in {Path(path).name}.")
     rig = rigs[0]
     bpy.context.view_layer.update()
-    bind = {_canonical(bone.name): rig.matrix_world @ bone.matrix_local for bone in rig.data.bones}
+    bind = {canonical_bone_name(bone.name): rig.matrix_world @ bone.matrix_local for bone in rig.data.bones}
     if len(bind) != len(rig.data.bones):
         raise ValueError("The FBX repeats a canonical bone name.")
     skinned = any(any(mod.type == 'ARMATURE' and mod.object == rig for mod in obj.modifiers)
@@ -152,7 +147,7 @@ def _read_fbx(path, rest_path):
 
     def pose_at(frame):
         scene.frame_set(frame)
-        return {_canonical(bone.name): arm.matrix_world @ bone.matrix for bone in arm.pose.bones}
+        return {canonical_bone_name(bone.name): arm.matrix_world @ bone.matrix for bone in arm.pose.bones}
 
     # The SIFAC FBX exporter presents the original Y-up rig upright in Blender.
     to_unity = _TO_UNITY @ _Y_UP_TO_BLENDER.transposed()

@@ -286,6 +286,37 @@ def test_builder():
         check(usf == 100.0, f"UnitScaleFactor is 100 ({usf})")
 
 
+def test_fbx_authored_bone_alias():
+    print("fbx authored bone alias:")
+    model = _toy_model()
+    animation = _toy_anim()
+    model.bones[1].name = "Umi_model_mof_root"
+    track = animation.tracks[0]
+    track.bone_name = "Umi_mode_mof_root"
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "umi.fbx"
+        sifac_fbx.write_model_fbx(output, model, [animation])
+        roots = fbxenc.parse_fbx(output.read_bytes())
+        objects = next(root for root in roots if root.name == "Objects")
+        bone, = [item for item in objects.find_all("Model")
+                 if item.props[1].startswith("Umi_model_mof_root\0")]
+        connections = next(root for root in roots if root.name == "Connections")
+        channels = {item.props[3] for item in connections.find_all("C")
+                    if item.props[0] == "OP" and item.props[2] == bone.props[0]}
+        check(channels == {"Lcl Translation", "Lcl Rotation"},
+              "authored spelling binds its curves to the original FBX bone")
+        check(track.bone_name == "Umi_mode_mof_root", "source track spelling stays intact")
+
+        animation.tracks.append(AnimTrack("Umi_model_mof_root", rotation=track.rotation))
+        try:
+            sifac_fbx.write_model_fbx(output, model, [animation])
+        except ValueError as exc:
+            rejected = "repeats bone Umi_model_mof_root" in str(exc)
+        else:
+            rejected = False
+        check(rejected, "two authored names cannot generate two curves for one FBX bone")
+
+
 def test_fbx_matrix_layout():
     """fbx_array must put translation at flat indices 12,13,14 (column-major,
     column-vector) — the layout Blender/Maya/Unity expect.  A regression here
@@ -1072,6 +1103,7 @@ def main():
     test_bcn()
     test_fbx_encoder()
     test_builder()
+    test_fbx_authored_bone_alias()
     test_fbx_matrix_layout()
     test_up_axis()
     test_texture_pipeline()

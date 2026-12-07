@@ -41,6 +41,7 @@ except Exception:
 
 import sifac_bmarc
 from sifac_mathutil import Mat4, Vec3
+from sifac_scene import canonical_bone_name
 
 
 def available() -> bool:
@@ -238,8 +239,21 @@ def _add_shape_keys(obj, sub):
 
 def build_animation(arm, model, animation, fps):
     rest = [_M(b.world_matrix) for b in model.bones]
-    tracks = {t.bone_name: t for t in animation.tracks}
-    animated = [b for b in model.bones if b.name in tracks]
+    names = {}
+    for bone in model.bones:
+        name = canonical_bone_name(bone.name)
+        if names.setdefault(name, bone.name) != bone.name:
+            raise ValueError(f"The source model repeats bone {name}.")
+    tracks_by_name = {}
+    for track in animation.tracks:
+        name = canonical_bone_name(track.bone_name)
+        previous = tracks_by_name.get(name)
+        if name in names and previous is not None and previous.bone_name != track.bone_name:
+            raise ValueError(f"The source take repeats bone {name}.")
+        tracks_by_name[name] = track
+    tracks = {bone.index: tracks_by_name[name] for bone in model.bones
+              if (name := canonical_bone_name(bone.name)) in tracks_by_name}
+    animated = [b for b in model.bones if b.index in tracks]
     if not animated:
         return
     # Union of all key frames keeps every bone's pose exact at sampled frames.
@@ -272,7 +286,7 @@ def build_animation(arm, model, animation, fps):
         # World pose for every bone (parent before child, file order works).
         P = {}
         for b in model.bones:
-            loc = _local_at(b, tracks.get(b.name), fr)
+            loc = _local_at(b, tracks.get(b.index), fr)
             P[b.index] = (_M(loc) if b.parent_index < 0
                           else P[b.parent_index] @ _M(loc))
         for b in animated:

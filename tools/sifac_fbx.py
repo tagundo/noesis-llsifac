@@ -27,7 +27,7 @@ from sifac_fbx_encode import FBXNode, write_fbx
 from sifac_mathutil import (Mat4, Quat, Vec3, euler_unwrap, euler_xyz_to_mat3,
                             mat3_row_to_quat, mat3_to_euler_xyz,
                             quat_to_euler_xyz)
-from sifac_scene import Animation, CameraAnim, Model
+from sifac_scene import Animation, CameraAnim, Model, canonical_bone_name
 
 # FBX time: 1 second == this many "ktime" ticks.
 KTIME_SECOND = 46186158000
@@ -230,10 +230,14 @@ class _Builder:
         if not self.model or not self.model.bones:
             return
         s = self.s
+        source_names = {}
         for bone in self.model.bones:
+            name = canonical_bone_name(bone.name)
+            if source_names.setdefault(name, bone.name) != bone.name:
+                raise ValueError(f"The source model repeats bone {name}.")
             mid = s.new_id()
             self.bone_ids.append(mid)
-            self.bone_by_name[bone.name] = mid
+            self.bone_by_name[name] = mid
             t, r, sc = bone.local_matrix.decompose()
             self.bone_rest_euler[bone.name] = r
             m = FBXNode("Model")
@@ -618,10 +622,14 @@ class _Builder:
         s.add(layer, "AnimationLayer")
         s.oo(layer_id, stack_id)
 
+        animated = {}
         for track in anim.tracks:
-            mid = self.bone_by_name.get(track.bone_name)
+            name = canonical_bone_name(track.bone_name)
+            mid = self.bone_by_name.get(name)
             if mid is None:
                 continue
+            if animated.setdefault(mid, track.bone_name) != track.bone_name:
+                raise ValueError(f"The source take repeats bone {name}.")
             if track.translation:
                 self._curve_node(
                     layer_id, mid, "Lcl Translation",
@@ -772,12 +780,12 @@ def _apply_up_axis(model: Model, animations, up_axis: str) -> None:
             b.world_matrix = (b.world_matrix or Mat4.identity()) * R
             if b.parent_index < 0:
                 b.local_matrix = b.local_matrix * R
-                roots.add(b.name)
+                roots.add(canonical_bone_name(b.name))
     else:
         roots = set()
     for anim in (animations or []):
         for tr in anim.tracks:
-            if tr.bone_name not in roots:
+            if canonical_bone_name(tr.bone_name) not in roots:
                 continue
             tr.translation = [(f, R.transform_vector(v)) for f, v in tr.translation]
             tr.rotation = [(f, mat3_row_to_quat(_mat3mul(q.to_mat3(), R3)))

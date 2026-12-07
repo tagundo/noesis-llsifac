@@ -13,6 +13,7 @@ from unicodedata import normalize
 from zlib import error as ZlibError
 
 from sifac_bmarc import parse_bmarc
+from sifac_scene import canonical_bone_name
 
 
 _CAST = r"[0-9]{2}_[a-z][a-z0-9]*"
@@ -93,14 +94,14 @@ def _key(pattern, name):
 
 
 def _rig_names(names):
-    unique = set(names)
+    unique = {canonical_bone_name(name) for name in names}
     if len(unique) != len(names):
         raise ValueError("The source model has duplicate bone names.")
     return unique
 
 
 def check_motion_binding(bones, tracks, *, take_name, model_name):
-    """Check an authored take against the original performer bind before retargeting."""
+    """Check canonical bone and track names against the original performer bind."""
     performer = _key(_MOTION, take_name)
     model_cast = _key(_MODEL, model_name)
     if performer and model_cast and performer != model_cast:
@@ -121,7 +122,8 @@ def _take(motion, archive, cast, chosen):
         raise ValueError("The motion file and authored take do not identify the same SIFAC cast.")
     if not isfinite(clip.fps) or clip.fps <= 0 or clip.end_frame <= 0:
         raise ValueError("The authored take has an invalid frame rate or duration.")
-    tracks = [track.bone_name for track in clip.tracks if track.translation or track.rotation or track.scale]
+    tracks = [canonical_bone_name(track.bone_name) for track in clip.tracks
+              if track.translation or track.rotation or track.scale]
     if not tracks or len(set(tracks)) != len(tracks):
         raise ValueError("The authored take has no active bone tracks or repeats a bone name.")
     return clip, set(tracks)
