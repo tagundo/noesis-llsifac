@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from copy import copy, deepcopy
 from hashlib import sha256
 import json
 from lzma import LZMAError
@@ -11,7 +12,7 @@ from struct import error as StructError
 import sys
 from zlib import error as ZlibError
 
-from btl_parse import FACE_COMMANDS, MAX_FILE_BYTES, read_performer_timeline
+from btl_parse import FACE_COMMANDS, MAX_FILE_BYTES, gaze_strength_ranges, read_performer_timeline
 
 
 PLAN_SCHEMA = "sifac-face-plan/1"
@@ -93,6 +94,54 @@ def load_eye_bindings(path, performer_id, index_map):
     return selected
 
 
+def _gaze_strength_intervals(timeline, gaze, *, audio_lead, duration):
+    original, unsupported = gaze_strength_ranges(timeline)
+    lead = audio_lead / 1000
+    ranges = [{**row, "start": lead + row["startFrame"] / 60, "stop": min(duration, lead + row["endFrame"] / 60)}
+              for row in original if lead + row["startFrame"] / 60 < duration]
+    if not ranges:
+        return gaze, set(), unsupported
+    derived, applied = [], set()
+    for cue in gaze:
+        start, stop = cue["start"], cue["stop"]
+        if stop - start <= 1e-9:
+            continue
+        active = [row for row in ranges if min(stop, row["stop"]) - max(start, row["start"]) > 1e-9]
+        if not active:
+            derived.append(cue)
+            continue
+        edges = sorted({start, stop, *(max(start, row["start"]) for row in active),
+                        *(min(stop, row["stop"]) for row in active)})
+        for left, right in zip(edges, edges[1:]):
+            if right - left <= 1e-9:
+                continue
+            middle = (left + right) / 2
+            control = next((row for row in active if row["start"] <= middle < row["stop"]), None)
+            segment = {**cue, "start": left, "stop": right}
+            if control is not None:
+                segment["weightForDirection"] = cue.get("weightForDirection", 1.) * control["strength"]
+                segment["sourceStrengthEvent"] = control["sourceEvent"]
+                applied.add(control["sourceEvent"])
+            derived.append(segment)
+    return derived, applied, unsupported
+
+
+def _lower_right_gaze(timeline, eyes, *, audio_lead, duration):
+    """Project the source lower-right fixed target onto the stock right and down inputs."""
+    commands = [row for row in timeline["events"] if row["opcode"] == 21]
+    expected = {"lookType": 2, "eyeFacialId": 100, "lookParamX": 3, "lookParamY": 0, "lookTarget": 0}
+    lead = audio_lead / 1000
+    result = []
+    for row, first, last in eyes._active_gaze(commands):
+        if row["values"] != expected:
+            continue
+        start, stop = lead + first / 60, min(duration, lead + last / 60)
+        if start < stop:
+            result.extend({"sourceEvent": row["index"], "start": start, "stop": stop,
+                           "target": target, "weightForDirection": .5} for target in (33, 32))
+    return result
+
+
 def _unmapped(timeline, presets, blinks, held, gaze, *, audio_lead, duration):
     blink_starts = {cue["start"] for cue in blinks}
     events = timeline["events"]
@@ -106,6 +155,7 @@ def _unmapped(timeline, presets, blinks, held, gaze, *, audio_lead, duration):
     bound_eyes = {event: 100 for event in blink_sources.values()}
     bound_eyes.update((cue["sourceEvent"], cue["sourceFacialId"]) for cue in held)
     bound_gaze = {cue["sourceEvent"] for cue in gaze}
+    bound_strength = {cue["sourceStrengthEvent"] for cue in gaze if "sourceStrengthEvent" in cue}
     result = []
     for row in events:
         opcode, event = row["opcode"], row["index"]
@@ -122,6 +172,10 @@ def _unmapped(timeline, presets, blinks, held, gaze, *, audio_lead, duration):
             if event in bound_gaze:
                 continue
             reason = "noNativeGazeInterval"
+        elif opcode == 22:
+            if event in bound_strength:
+                continue
+            reason = "noVerifiedNativeGazeStrengthBinding"
         else:
             reason = "noVerifiedNativeBinding"
         if lead + row["sourceFrame"] / 60 >= duration:
@@ -156,6 +210,18 @@ def make_plan(timeline_raw, presets_raw, *, performer_id, audio_lead, duration, 
     animations = {facial_id: face.read_morph_animation(raw) for facial_id, (_, raw) in eye_bindings.items()}
     clock = {"audio_lead": audio_lead, "duration": duration}
     gaze, gaze_coverage = eyes.gaze_cues(timeline, **clock)
+    if any(row["opcode"] == 21 and row["values"].get("lookParamX") == 3 for row in timeline["events"]):
+        additional = _lower_right_gaze(timeline, eyes, **clock)
+        if additional:
+            added = len({cue["sourceEvent"] for cue in additional})
+            gaze = sorted([*gaze, *additional], key=lambda cue: cue["start"])
+            gaze_coverage = {**gaze_coverage, "boundCommands": gaze_coverage["boundCommands"] + added,
+                             "unsupportedCommands": gaze_coverage["unsupportedCommands"] - added,
+                             "nativeIntervals": len(gaze)}
+    gaze, strengths, unsupported = _gaze_strength_intervals(timeline, gaze, **clock)
+    if strengths or unsupported:
+        gaze_coverage = {**gaze_coverage, "nativeIntervals": len(gaze),
+                         "boundStrengthCommands": len(strengths), "unsupportedStrengthCommands": len(unsupported)}
     blinks, blink_coverage = [], {}
     if 100 in animations:
         blinks, blink_coverage = eyes.blink_cues(timeline, presets, animations[100], **clock)
@@ -203,6 +269,47 @@ def verify_inputs(plan, timeline_raw, presets_path, *, performer_id, audio_lead,
         raise ValueError("The face plan differs from the verified cues or source eye motions. Export it again.")
 
 
+def _extend_gaze(raw, track_id, slots):
+    """Clone local stock gaze slots when source strength splits the donor clips."""
+    import UnityPy
+    from webtools.core.mv_studio_timeline import extend_camera_preloads
+
+    environment = UnityPy.load(raw)
+    path_id = int(track_id.rsplit(":", 1)[1])
+    track, = [obj for obj in environment.objects if obj.path_id == path_id]
+    file = track.assets_file
+    tree = track.read_typetree(check_read=True)
+    clips = tree["m_Clips"]
+    if not clips:
+        raise ValueError("The native gaze lane needs a stock clip template for the additional intervals.")
+    template = clips[0]
+    pointer = template["m_Asset"]
+    if pointer["m_FileID"] or template["m_AnimationCurves"]["m_PathID"]:
+        raise ValueError("Choose a local stock gaze clip with no custom animation.")
+    playable = file.objects[pointer["m_PathID"]]
+    state = playable.read_typetree(check_read=True)
+    if not {"target", "weightForDirection", "m_Script"} <= state.keys():
+        raise ValueError("The native gaze clip does not use the stock playable fields.")
+    preload, = [obj for obj in file.objects.values() if obj.type.name == "AssetBundle"]
+    bundle = preload.read_typetree(check_read=True)
+    available, links = 1, []
+    for _ in range(slots - len(clips)):
+        while available in file.objects:
+            available += 1
+        new = copy(playable)
+        new.path_id = available
+        file.objects[available] = new
+        ref = {"m_FileID": 0, "m_PathID": available}
+        slot = deepcopy(template)
+        slot.update(m_Asset=ref, m_Start=0., m_Duration=0.)
+        clips.append(slot)
+        links.append(ref)
+    extend_camera_preloads(bundle, links)
+    preload.save_typetree(bundle)
+    track.save_typetree(tree)
+    return environment.file.save(packer="lz4")
+
+
 def apply_plan(native_raw, native_name, plan, *, member_slot):
     """Apply the result of make_plan and return the timeline and its coverage receipt."""
     from webtools.core import mv_studio_timeline, sifac_native_eye_binding as eyes
@@ -214,19 +321,28 @@ def apply_plan(native_raw, native_name, plan, *, member_slot):
     blinks, held, gaze = (plan[key] for key in ("blinks", "heldEyelids", "gaze"))
     if not (blinks or held or gaze):
         raise ValueError("The face plan contains no supported cues to apply.")
+    input_digest = sha256(native_raw).hexdigest()
     tracks = mv_studio_timeline.parse_timeline(native_raw, native_name)["tracks"]
+    binding = f"/EntryPoint/Live/Members/Member{member_slot}"
+    if any("weightForDirection" in cue for cue in gaze):
+        selected, = [track for track in tracks if track["kind"] == "gaze" and track.get("binding") == binding]
+        if len(gaze) > len(selected["events"]):
+            native_raw = _extend_gaze(native_raw, selected["id"], len(gaze))
+            tracks = mv_studio_timeline.parse_timeline(native_raw, native_name)["tracks"]
     replacement = {}
     if blinks or held:
         eye = eyes._bind(tracks, "eyes", blinks, member_slot)
         replacement[eye["id"]] = eye
     if gaze:
-        binding = f"/EntryPoint/Live/Members/Member{member_slot}"
         # A donor may retain a muted gaze lane. The native exporter can
         # enable it once the binder has replaced its clips with source cues.
         available = [{**track, "muted": False}
                      if track["kind"] == "gaze" and track.get("binding") == binding else track
                      for track in tracks]
         look = eyes._bind(available, "gaze", gaze, member_slot)
+        for event, cue in zip(look["events"], gaze):
+            if "weightForDirection" in cue:
+                event["values"]["weightForDirection"] = cue["weightForDirection"]
         replacement[look["id"]] = look
     output = mv_studio_timeline.export_timeline(
         native_raw, native_name, [replacement.get(track["id"], track) for track in tracks])
@@ -234,7 +350,7 @@ def apply_plan(native_raw, native_name, plan, *, member_slot):
         output = eyes._write_eye_curves(output, eye["id"], enumerate(blinks))
     if held:
         output = eyes.add_held_eyelids(output, native_name, cues=held, member_slot=member_slot)
-    return output, {**plan, "memberSlot": member_slot, "inputSha256": sha256(native_raw).hexdigest(),
+    return output, {**plan, "memberSlot": member_slot, "inputSha256": input_digest,
                     "outputSha256": sha256(output).hexdigest()}
 
 

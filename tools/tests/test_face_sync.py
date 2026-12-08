@@ -120,6 +120,25 @@ class FaceSyncTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the verified cues"):
                 sync.verify_inputs(edited, source, Path("presets.bin"), **options)
 
+    def test_native_gaze_strength_expires_at_the_source_boundary(self):
+        command = {"opcode": 22, "index": 7, "sourceFrame": 60, "sourceDuration": 30,
+                   "values": {"eyeFacialId": 100, "eyeControlValue": 60}}
+        cue = {"sourceEvent": 3, "start": 0.5, "stop": 3.5, "target": 33, "weightForDirection": 0.5}
+        clips, bound, unsupported = sync._gaze_strength_intervals(
+            {"events": [command]}, [cue], audio_lead=500, duration=4)
+        self.assertEqual([(row["start"], row["stop"], row["weightForDirection"]) for row in clips],
+                         [(0.5, 1.5, 0.5), (1.5, 2.0, 0.30), (2.0, 3.5, 0.5)])
+        self.assertEqual((bound, unsupported), ({7}, []))
+        self.assertEqual(clips[1]["sourceStrengthEvent"], 7)
+
+    def test_overlapping_strength_events_are_explicitly_unmapped(self):
+        command = {"opcode": 22, "index": 7, "sourceFrame": 60, "sourceDuration": 30,
+                   "values": {"eyeFacialId": 100, "eyeControlValue": 60}}
+        commands = [command, {**command, "index": 8, "sourceFrame": 80}]
+        cue = {"sourceEvent": 3, "start": 0.5, "stop": 3.5, "target": 33}
+        actual = sync._gaze_strength_intervals({"events": commands}, [cue], audio_lead=500, duration=4)
+        self.assertEqual(actual, ([cue], set(), [7, 8]))
+
 
 if __name__ == "__main__":
     unittest.main()

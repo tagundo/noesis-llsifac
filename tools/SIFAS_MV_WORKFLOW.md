@@ -104,6 +104,12 @@ python3 tools/sifac_face_sync.py export --modtools ../SIFAS-MODDING-HELPING-TOOL
   --audio-lead-ms 3664 --duration 115.41984126984127 --output face-01.json
 ```
 
+BTLB 시선 강도 명령 22의 확인된 모드 100을 시선 클립에 적용합니다.
+강도가 바뀌는 원본 프레임에서 클립을 나누고, 명령이 끝나면 원래 시선
+강도로 돌아갑니다. 고정 시선 3은 기본 오른쪽과 아래쪽 입력을 함께
+사용합니다. 겹치거나 해석을 확인하지 못한 명령은 계획의 미이식 항목에
+남습니다. 변환 도구를 업데이트한 뒤 기존 표정 계획을 다시 내보냅니다.
+
 0540 니코에서만 검증한 눈 매핑은 `--eye 100 1 --eye 104 12 --eye 105 13
 --eye 115 1 --eye 125 5`입니다. 이 경우 `--face-motions c09.pac`와
 검증에 사용한 `--face-bank` 식별자를 함께 지정합니다. 0540은 일반

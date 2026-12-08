@@ -195,6 +195,36 @@ def read_performer_timeline(data, *, performer_id):
     return {"kind": 1, "id": performer_id, "events": selected}
 
 
+def gaze_strength_ranges(timeline):
+    """Report type-22 gaze gain and authored expiry in source frames.
+
+    The eye controller divides the first payload value by 100 on activation
+    and restores its default of 1.0 on expiry. This control is independent
+    of eyelids and other preset morphs.
+    """
+    commands = sorted((row for row in timeline["events"] if row["opcode"] == 22),
+                      key=lambda row: (row["sourceFrame"], row["index"]))
+    result, unsupported = [], []
+    for command in commands:
+        values = command["values"]
+        frame = command["sourceFrame"]
+        until = frame + command["sourceDuration"]
+        gain = values["eyeControlValue"]
+        if values.get("eyeFacialId") != 100 or not 0 <= gain <= 100 or until <= frame:
+            unsupported.append(command["index"])
+            continue
+        result.append({"sourceEvent": command["index"], "startFrame": frame,
+                       "endFrame": until, "strength": gain / 100})
+
+    overlaps = set()
+    for index, current in enumerate(result):
+        for following in result[index + 1:]:
+            if following["startFrame"] >= current["endFrame"]:
+                break
+            overlaps.update((current["sourceEvent"], following["sourceEvent"]))
+    return [row for row in result if row["sourceEvent"] not in overlaps], sorted(set(unsupported) | overlaps)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="extracted scene_chara or scene_stage BTLB file")
