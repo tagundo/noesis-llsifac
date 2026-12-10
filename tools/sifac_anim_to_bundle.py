@@ -38,6 +38,26 @@ Two modes
     ``.anim`` values to ~1e-7 and the bundle re-packs/re-loads cleanly.  Final
     in-game playback is the one thing that needs Unity, so test it there.
 
+    Node-scaling gate (hard failure): before the bundle is written, the clip
+    must pass ``nodescale_safe.clip_violations`` -- no scale curve on a member
+    node, Reference/Move/Hips_Position X/Z constant at the rig rest (the
+    horizontal travel belongs on Reference/Move, as ``sifac_anim_retarget.py``
+    writes it by default), no curve on a node that a suit's
+    LiveCoreMemberNodeScaling sets unless stock SIFAS clips animate it, and no
+    value baked from one suit's Move scale.  Otherwise the game would scale the
+    travel by each character's Move value, or the clip would be right for one
+    costume only.  See ``nodescale_safe.py``.
+
+    A clip with root travel must also prove that the travel is the source's,
+    undivided: the written Move + Hips_Position must give back, on every
+    frame and within 1e-6 m, the pelvis samples the clip was baked from
+    (``nodescale_safe.root_motion_violations``).  A constant ratio, such as
+    one suit's Move value moved onto the Reference/Move lane, fails.
+    ``sifac_anim_retarget.py`` passes its samples directly for ``--format
+    unity`` and writes them next to an ``.anim`` as ``CLIP.source-root.json``;
+    this CLI reads that file (or ``--source-root``) and refuses a root-motion
+    clip without one.
+
 Requirements
 ------------
 ``pip install UnityPy`` (pure Python; no Unity, no bpy).
@@ -49,12 +69,13 @@ Usage
     python3 sifac_anim_to_bundle.py --inspect ch0202_so2003.bundle
     python3 sifac_anim_to_bundle.py --inspect ch0202_so2003.bundle --dump-tree
     python3 sifac_anim_to_bundle.py --template ch0202_so2003.bundle \\
-        --anim 0510.anim --out 0510_so.bundle
+        --anim 0510.anim --out 0510_so.bundle   # reads 0510.source-root.json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import zlib
@@ -375,18 +396,103 @@ def build_dense_clip(tree, anim, clip_name=None, sample_rate=60.0):
     return tree, frames, curve_count, len(columns)
 
 
+SOURCE_ROOT_SCHEMA = "sifac-source-root/1"
+SOURCE_ROOT_SUFFIX = ".source-root.json"
+# member-relative transforms whose localPosition sum is the pelvis position at Move scale 1
+ROOT_CHAIN = ("", "Reference", "Reference/Move", "Reference/Move/Hips_Position")
+
+
+def source_root_path(anim):
+    """Where sifac_anim_retarget writes the source root samples of ``CLIP.anim``."""
+    anim = Path(anim)
+    return anim.with_name(anim.stem + SOURCE_ROOT_SUFFIX)
+
+
+def write_source_root(path, clip_name, times, positions):
+    """Record the pelvis samples a clip's root lanes were written from.
+
+    ``positions`` are, per ``times`` entry, the pelvis position (x, y, z)
+    relative to the member root at Move scale 1 (Hips_Position localPosition
+    on the neutral stock Reference/Move).  The node-scaling gate compares the
+    written clip with them.
+    """
+    if len(times) != len(positions):
+        raise ValueError("source root: %d times for %d positions" % (len(times), len(positions)))
+    record = {"schema": SOURCE_ROOT_SCHEMA, "clip": clip_name,
+              "meaning": "pelvis position relative to the member root at Move scale 1, per time",
+              "times": [float(t) for t in times],
+              "positions": [[float(c) for c in p] for p in positions]}
+    Path(path).write_text(json.dumps(record) + "\n", encoding="utf-8")
+    return path
+
+
+def read_source_root(path):
+    """[(time, (x, y, z))] from a ``write_source_root`` file."""
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or record.get("schema") != SOURCE_ROOT_SCHEMA:
+        raise ValueError("%s is not a %s file" % (path, SOURCE_ROOT_SCHEMA))
+    times, positions = record.get("times"), record.get("positions")
+    if (not isinstance(times, list) or not isinstance(positions, list) or len(times) != len(positions)
+            or len(times) < 2 or any(not isinstance(p, list) or len(p) != 3 for p in positions)):
+        raise ValueError("%s: times and (x, y, z) positions must pair up" % path)
+    return [(float(t), tuple(float(c) for c in p)) for t, p in zip(times, positions)]
+
+
+def _has_root_travel(tree):
+    """True when the clip writes a position lane on the member root chain (it carries root travel)."""
+    chain = {crc32_path(p) for p in ROOT_CHAIN}
+    return any(b["typeID"] == 4 and b["attribute"] == 1 and (b["path"] & 0xffffffff) in chain
+               for b in tree["m_ClipBindingConstant"]["genericBindings"])
+
+
+def source_travel_on_grid(source_travel, frames, sample_rate=60.0):
+    """Source pelvis keys [(time, (x, y, z))] on build_dense_clip's frame grid, with the same linear resampling."""
+    grid = [i / sample_rate for i in range(frames)]
+    rows = _resample(sorted(source_travel, key=lambda key: key[0]), grid)
+    if len(rows) != frames:
+        raise ValueError("node-scaling gate: the source root has no samples")
+    return rows
+
+
+def nodescale_violations(tree, where, source_travel=None, require_proof=False):
+    """nodescale_safe R1/R2/R3/R4(Move scale)/R5 for one AnimationClip typetree (empty list = pass).
+
+    ``source_travel``: the source pelvis samples on the clip's own frame grid,
+    one (x, y, z) row per dense frame; adds the reference-free R5a (any frame
+    more than 1e-6 m off, or a constant ratio such as a suit's Move value,
+    fails).  ``require_proof``: a body clip without them fails (R5a unproven).
+    """
+    import nodescale_safe
+
+    return nodescale_safe.clip_violations(tree, where, nodescale_safe.load_data_targets(None),
+                                          source_travel=source_travel, require_proof=require_proof)
+
+
 def inject(template, anim, out, clip_name=None, sample_rate=60.0,
-           target=None, verbose=True):
+           target=None, verbose=True, source_root=None):
     try:
+        if source_root is None and source_root_path(anim).is_file():
+            source_root = source_root_path(anim)
+        travel = read_source_root(source_root) if source_root is not None else None
+        if verbose and source_root is not None:
+            print("[inject] source root     : %s" % source_root)
         return inject_curves(template, parse_anim(anim), out, clip_name=clip_name,
-                             sample_rate=sample_rate, target=target, verbose=verbose)
+                             sample_rate=sample_rate, target=target, verbose=verbose,
+                             source_travel=travel)
     except ValueError as error:
         raise SystemExit(str(error)) from None
 
 
 def inject_curves(template, parsed, out, clip_name=None, sample_rate=60.0,
-                  target=None, verbose=True):
-    """Inject in-memory curve data into a new copy of a template bundle."""
+                  target=None, verbose=True, source_travel=None):
+    """Inject in-memory curve data into a new copy of a template bundle.
+
+    ``source_travel``: [(time, (x, y, z))] pelvis samples the root lanes were
+    written from (see ``write_source_root``).  They are resampled onto the
+    clip's frame grid exactly like the curves, and the node-scaling gate
+    compares the written clip with them.  A clip with root travel and no
+    samples is refused, and nothing is written.
+    """
     if not HAVE_UNITYPY:
         raise ValueError("UnityPy is required: pip install UnityPy")
     env = UnityPy.load(str(template))
@@ -422,6 +528,12 @@ def inject_curves(template, parsed, out, clip_name=None, sample_rate=60.0,
 
     tree, frames, ccount, nbind = build_dense_clip(
         tree, parsed, clip_name=clip_name, sample_rate=sample_rate)
+    grid_travel = None if source_travel is None else source_travel_on_grid(source_travel, frames, sample_rate)
+    violations = nodescale_violations(tree, "clip %r" % tree.get("m_Name"), source_travel=grid_travel,
+                                      require_proof=_has_root_travel(tree))
+    if violations:
+        raise ValueError("node-scaling gate: " + "; ".join(
+            "%s %s" % (v["rule"], v["detail"]) for v in violations))
     reader.save_typetree(tree)
     data = env.file.save()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -455,6 +567,10 @@ def main():
     ap.add_argument("--target", default=None,
                     help="for a multi-clip bundle, the name of the clip to "
                          "replace (default: the first)")
+    ap.add_argument("--source-root", metavar="JSON", default=None,
+                    help="source pelvis samples the .anim root lanes were written from "
+                         "(default: CLIP.source-root.json next to the .anim, written by "
+                         "sifac_anim_retarget.py); a root-motion clip without them is refused")
     args = ap.parse_args()
 
     if not HAVE_UNITYPY:
@@ -466,7 +582,8 @@ def main():
         return 0
     if args.template and args.anim and args.out:
         inject(args.template, args.anim, args.out,
-               clip_name=args.clip_name, sample_rate=args.fps, target=args.target)
+               clip_name=args.clip_name, sample_rate=args.fps, target=args.target,
+               source_root=args.source_root)
         return 0
     ap.error("use --inspect BUNDLE, or --template/--anim/--out together")
 

@@ -761,12 +761,21 @@ def _trim_frame_range(first, last, fps, song_length, mode):
 
 
 def _stage_position_curves(tbl, full_path, hip_positions):
-    """Drive the stock stage root and pelvis using their separate translation lanes."""
+    """Drive the stock stage root and pelvis using their separate translation lanes.
+
+    This is the stock SIFAS form and the default for every root-motion bake: the horizontal travel goes on
+    Reference/Move localPosition (Y 0) and Hips_Position keeps X/Z constant at its rig rest (only the pelvis height
+    moves). Move is the node that the suit's LiveCoreMemberNodeScaling scales; travel written on its child
+    Hips_Position would be multiplied by that scale (a different distance for every character / costume), and a
+    clip that divides it by one suit's value is right for that suit only. sifac_anim_to_bundle refuses both
+    (nodescale_safe gate R2 / R5).
+    """
     hip_parent, _, hip_rest = tbl["Hips_Position"]
     neutral = (0., 0., 0., 1.), (0., 0., 0.)
     if (hip_parent != "Move" or tbl.get("Move") != ("Reference", *neutral)
             or tbl.get("Reference", (None, None, None))[1:] != neutral):
-        raise ValueError("Source stage placement needs the stock SIFAS Reference/Move/Hips_Position rig.")
+        raise ValueError("Travel on Reference/Move needs the stock SIFAS Reference/Move/Hips_Position rig "
+                         "(--legacy-hips-position-travel bakes a non-stock rig; sifac_anim_to_bundle refuses it).")
     rest_x, _, rest_z = hip_rest
     move = [(x - rest_x, 0., z - rest_z) for x, _, z in hip_positions]
     pelvis = [(rest_x, y, rest_z) for _, y, _ in hip_positions]
@@ -781,11 +790,13 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   song_length=None, verbose=True, source_rest=None, take=None,
                   bundle_template=None, bundle_target=None, *, trim_mode="front",
                   audio_samples=None, audio_rate=None, preserve_shoulder_bind=True,
-                  source_stage_placement=False):
+                  source_stage_placement=False, legacy_hips_position_travel=False):
     formats = _output_formats(formats, bundle_template, bundle_target)
     use_audio_clock = audio_samples is not None or audio_rate is not None
     if source_stage_placement and not root_motion:
         raise ValueError("Source stage placement requires Hips translation.")
+    if source_stage_placement and legacy_hips_position_travel:
+        raise ValueError("Source stage placement writes the travel on Reference/Move; drop --legacy-hips-position-travel.")
     if use_audio_clock and (frame_end is not None or song_length is not None):
         raise ValueError("Use the exact audio clock or manual motion trimming.")
     out_base = os.path.splitext(str(out_anim))[0]
@@ -973,9 +984,12 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   % (len(roll_curves), twist_strength,
                      ", ".join(p.split("/")[-1] for p, _ in roll_curves)))
     pos_curves = []
-    if source_stage_placement:
+    if do_root and not legacy_hips_position_travel:
+        # stock form for every root-motion bake (relative or --source-stage-placement): travel on Move
         pos_curves = _stage_position_curves(tbl, full_path, hp_pos)
     elif do_root:
+        print("[warn] --legacy-hips-position-travel: the travel is on Hips_Position, so the suit's Move scale "
+              "scales it; sifac_anim_to_bundle refuses this clip.")
         pos_curves.append((full_path(hp), hp_pos))
 
     clip_name = clip_name or Path(sifac_fbx).stem
@@ -984,13 +998,23 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
         anim_path = out_anim if str(out_anim).lower().endswith(".anim") else out_base + ".anim"
         write_anim(anim_path, clip_name, times, rot_curves, pos_curves, fps=60)
         written.append(anim_path)
+        if do_root:
+            # the node-scaling gate of sifac_anim_to_bundle proves the .anim root lanes against these
+            from sifac_anim_to_bundle import source_root_path, write_source_root
+
+            root_path = write_source_root(source_root_path(anim_path), clip_name, times, hp_pos)
         if verbose:
             print("[ok] %s  (%d frames, %d rotation curves, %d position curves)"
                   % (anim_path, len(frames), len(rot_curves), len(pos_curves)))
+            if do_root:
+                print("[ok] %s  (source root for the node-scaling gate)" % root_path)
 
     if "unity" in formats:
         curves = sampled_clip(clip_name, times, rot_curves, pos_curves)
-        inject_curves(bundle_template, curves, bundle_path, target=bundle_target, verbose=verbose)
+        # hp_pos is the pelvis relative to the member root at Move scale 1 (Reference/Move is neutral): the
+        # gate requires Move + Hips_Position in the written clip to give it back on every frame (no division)
+        inject_curves(bundle_template, curves, bundle_path, target=bundle_target, verbose=verbose,
+                      source_travel=list(zip(times, hp_pos)) if do_root else None)
         written.append(str(bundle_path))
 
     # Other formats: bake the motion onto a SIFAS rig and export via Blender.
@@ -1076,6 +1100,7 @@ def _run_bmarc_batch(args, formats):
                           target_model=options.get("target_model"), song_length=args.song_length,
                           trim_mode=args.trim_mode, preserve_shoulder_bind=not args.source_world_shoulders,
                           source_stage_placement=args.source_stage_placement,
+                          legacy_hips_position_travel=args.legacy_hips_position_travel,
                           source_rest=options["source_rest"], take=job["take"],
                           bundle_template=options.get("bundle_template"), bundle_target=options.get("bundle_target"))
         except Exception as exc:  # Other actors can still finish the batch.
@@ -1115,6 +1140,10 @@ def main():
     ap.add_argument("--no-root-motion", action="store_true", help="skip Hips translation")
     ap.add_argument("--source-stage-placement", action="store_true",
                     help="retain each source performer's position on the shared source stage")
+    ap.add_argument("--legacy-hips-position-travel", action="store_true",
+                    help="write the horizontal travel on Hips_Position instead of Reference/Move (pre-node-scaling "
+                         "form, for a non-stock rig only: the suit's Move scale then scales the travel, and "
+                         "sifac_anim_to_bundle refuses the clip)")
     ap.add_argument("--no-twist-bones", action="store_true",
                     help="skip driving the roll/twist bones (ArmRoll/ForeArmRoll); "
                          "leaving them at rest can pinch the shoulder/elbow skin")
@@ -1213,7 +1242,8 @@ def main():
                               source_rest=source_rest, take=args.take,
                               bundle_template=args.bundle_template, bundle_target=args.bundle_target,
                               preserve_shoulder_bind=not args.source_world_shoulders,
-                              source_stage_placement=args.source_stage_placement)
+                              source_stage_placement=args.source_stage_placement,
+                              legacy_hips_position_travel=args.legacy_hips_position_travel)
             except Exception as e:  # keep going through the batch
                 print("[fail] %s: %s" % (fb.name, e))
                 failures += 1
@@ -1234,7 +1264,8 @@ def main():
                   bundle_template=args.bundle_template, bundle_target=args.bundle_target,
                   audio_samples=args.audio_samples, audio_rate=args.audio_rate,
                   preserve_shoulder_bind=not args.source_world_shoulders,
-                  source_stage_placement=args.source_stage_placement)
+                  source_stage_placement=args.source_stage_placement,
+                  legacy_hips_position_travel=args.legacy_hips_position_travel)
     return 0
 
 

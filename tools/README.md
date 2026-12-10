@@ -525,7 +525,21 @@ python3 sifac_anim_retarget.py --batch ./sifac_motions --models-dir ./sifac_mode
 `UnityFS`)을 읽으므로, 클립을 게임에 넣으려면 번들 안에 들어가야 합니다. Unity
 없이 번들을 **처음부터** 만드는 건 불안정하므로, 이 도구는 게임에서 추출한 **실제
 번들을 템플릿**으로 받아 그 안의 `AnimationClip`을 우리 클립으로 **바꿔치기**한 뒤
-다시 묶습니다 (`pip install UnityPy`, Unity·bpy 불필요).
+다시 묶습니다 (`pip install UnityPy numpy`, Unity·bpy 불필요).
+
+번들에 쓰기 전에 노드 스케일 검사(`nodescale_safe.py`)를 통과해야 합니다. 실패하면 번들을 쓰지 않고
+멈춥니다. 수평 이동은 `Reference/Move`에, 골반 높이만 `Hips_Position`에 있어야 합니다
+(`Hips_Position` X/Z는 리그 기본값으로 고정). 순정 SIFAS 동작과 같은 형태입니다. 이렇게 해야 의상의
+`LiveCoreMemberNodeScaling`(Move·엉덩이·머리·가슴 크기)이 어느 캐릭터나 의상에서도 그대로 적용됩니다.
+`sifac_anim_retarget.py`는 기본으로 이 형태를 씁니다. `--legacy-hips-position-travel`로 만든 클립은
+이동 거리가 캐릭터마다 달라지므로 이 도구가 거부합니다. `sifac_port_timeline.py`는 MemberScale 트랙이
+있으면 분리하고 같은 검사를 실행합니다.
+
+루트 이동이 있는 클립은 원본 골반 위치와도 비교합니다. 번들에 쓴 `Move` + `Hips_Position`이 모든
+프레임에서 리타깃한 원본 골반 위치와 1e-6m 안에서 같아야 합니다. 어느 캐릭터의 Move 값으로 이동을
+나누면 일정한 비율이 생기므로 거부됩니다(`Move` 쪽으로 옮긴 나눗셈도 같습니다). `--format unity`는
+리타깃 샘플을 바로 넘깁니다. `.anim`을 쓰면 옆에 `CLIP.source-root.json`이 함께 생기고, 아래 주입
+명령이 이 파일을 읽습니다(다른 위치는 `--source-root`). 이 파일이 없는 루트 이동 클립은 쓰지 않습니다.
 
 ```bash
 # 1) (선택) 번들 내부 형식 확인
