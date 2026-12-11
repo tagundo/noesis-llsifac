@@ -252,7 +252,7 @@ def main(argv=None):
     compare.add_argument("--song-id", required=True, help="SIFAC song ID, such as 0120.")
     compare.add_argument("--member-slots", type=_member_slots, required=True)
     compare.add_argument("--lyric-lanes", type=partial(_member_slots, destination_limit=100, example="11:2,12:3"),
-                         help="Source member to raw personal lyrics lane if the cast uses renumbered lanes.")
+                         help="Source member to raw personal lyrics lane, overriding the lane of the chara table.")
     compare.add_argument("--offset-frames", type=int, help="Measured SIFAS minus SIFAC offset at 60 Hz.")
     compare.add_argument("--repeat-joins", action="store_true", help="Read measured stock curve edges for supported same-vowel joins.")
     compare.set_defaults(run=_compare)
@@ -275,7 +275,7 @@ def main(argv=None):
     export.add_argument("--small-i-geometry", type=Path,
                         help="Measured source aperture ratio when the target head has no separate small-I pose.")
     export.add_argument("--performer-id", type=int, required=True)
-    export.add_argument("--lyric-lane", type=int, help="Raw personal lyrics lane if this performer uses a renumbered lane.")
+    export.add_argument("--lyric-lane", type=int, help="Raw personal lyrics lane, overriding the lane of the chara table.")
     export.add_argument("--audio-lead-ms", type=int, required=True, help="Score lead used in the native Timeline.")
     export.add_argument("--duration", type=float, required=True, help="Measured music duration in seconds.")
     export.set_defaults(run=_export)
