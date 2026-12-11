@@ -15,7 +15,7 @@ import btl_parse
 import sifac_lip_pairs
 from sifac_lip_sync import _reference_weights
 import sifac_native
-from sifac_performer_lanes import performer_lanes
+from sifac_performer_lanes import performer_lanes, score_target_lane
 
 
 # Written out from the eboot table rather than derived from the module: lane L in 2..12 names chara
@@ -55,6 +55,15 @@ class PerformerLaneTests(unittest.TestCase):
         for chara in _REFUSED:
             with self.subTest(chara=chara), self.assertRaisesRegex(ValueError, "chara ID with its own timeline lane"):
                 performer_lanes(chara)
+
+    def test_score_targets_fold_onto_lanes_one_to_ten(self):
+        # eboot 0x9a520: target 1..10 -> lane t, 11..20 -> lane t - 10, anything else -> no lane, so no
+        # score row reaches lanes 11 and 12.
+        expected = [(0, None), (1, 1), (2, 2), (9, 9), (10, 10), (11, 1), (12, 2), (19, 9), (20, 10), (21, None),
+                    (22, None), (2 ** 32 - 1, None), (True, None), (2., None)]
+        for target, lane in expected:
+            with self.subTest(target=target):
+                self.assertEqual(score_target_lane(target), lane)
 
     def test_facial_timeline_selects_the_charas_own_track(self):
         raw = chara_timeline()
