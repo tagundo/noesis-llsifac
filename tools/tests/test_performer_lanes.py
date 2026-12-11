@@ -149,6 +149,27 @@ class OriginalSongLaneTests(unittest.TestCase):
                     checked += len(cast)
             self.assertGreaterEqual(checked, 708)
 
+    def test_original_face_commands_hold_the_eboot_field_domains(self):
+        """op 17 is the 1400 layer's playback rate and op 21/22 carry gaze speed codes (btl_parse FACE_COMMANDS)."""
+        seen = {17: set(), 21: set(), 22: set()}
+        files = 0
+        with zipfile.ZipFile(_SONGS) as archive:
+            songs = sorted({match[1] for name in archive.namelist()
+                            for match in [re.fullmatch(r"live/(\d{4})/\1\.pac", name)] if match})
+            for song in songs:
+                timeline = _arc(_arc(archive.read(f"live/{song}/{song}.pac"))["timeline.pac"])
+                for name, raw in timeline.items():
+                    if not re.fullmatch(rf"scene_chara_{song}_\d\d\.btlb", name):
+                        continue
+                    raw = sifac_native.decompress_cmp(raw) if sifac_native.is_cmp_bytes(raw) else raw
+                    files += 1
+                    for event in btl_parse.parse_btlb(raw, "chara")["events"]:
+                        if event["type"] in seen:
+                            values = event["face_command"]["values"]
+                            seen[event["type"]].add(values["playbackRate" if event["type"] == 17 else "speed"])
+        self.assertGreaterEqual(files, 125)
+        self.assertEqual(seen, {17: {1.}, 21: {99, 100, 101}, 22: {99, 100, 101}})
+
 
 if __name__ == "__main__":
     unittest.main()

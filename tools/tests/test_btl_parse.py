@@ -48,11 +48,12 @@ class BTLBTests(unittest.TestCase):
 
     def test_typed_gaze_strength_and_tears_retain_raw_source_fields(self):
         for opcode, payload, fields in (
-                (21, struct.pack("<BBBBI", 2, 44, 7, 3, 6),
-                 {"lookType": 2, "eyeFacialId": 44, "lookParamX": 7, "lookParamY": 3, "lookTarget": 6}),
-                (22, struct.pack("<II", 35, 100),
-                 {"eyeControlValue": 35, "eyeFacialId": 100, "eyeControlNormalizedValue": .35}),
-                (17, struct.pack("<f", .5), {"tearyStrength": .5}),
+                # op 21 byte 1 and op 22's second word are gaze speed codes; op 17 is the 1400 layer's rate.
+                (21, struct.pack("<BBBBI", 2, 99, 7, 3, 6),
+                 {"lookType": 2, "speed": 99, "lookParamX": 7, "lookParamY": 3, "lookTarget": 6}),
+                (22, struct.pack("<II", 35, 101),
+                 {"eyeControlValue": 35, "speed": 101, "eyeControlNormalizedValue": .35}),
+                (17, struct.pack("<f", .5), {"playbackRate": .5}),
                 (49, struct.pack("<14f12s", *range(14), b"opaque"),
                  {"eyeConfigValues": list(range(14)), "eyeConfigTail": b"opaque\0\0\0\0\0\0".hex()})):
             with self.subTest(opcode=opcode):

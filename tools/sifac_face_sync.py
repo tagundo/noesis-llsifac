@@ -15,6 +15,9 @@ from btl_parse import FACE_COMMANDS, MAX_FILE_BYTES, read_performer_timeline
 
 
 PLAN_SCHEMA = "sifac-face-plan/1"
+# Unmapped rows copy the decoded command values. Plans exported before btl_parse took the eboot field names
+# (op 17 playbackRate, op 21/22 speed) hold these instead and no longer reproduce.
+_OLD_FIELD_NAMES = frozenset({"tearyStrength", "eyeFacialId"})
 _NATIVE_BINDINGS = frozenset({100, 104, 105, 115, 125})
 _MOTION_NAME = re.compile(r"mot_([0-9]{2})_.+_facial_([0-9]{3})(?:_.+)?\.(?:bmarc|bma)", re.IGNORECASE)
 _MAX_ASSET_BYTES = 96 << 20
@@ -184,6 +187,11 @@ def verify_inputs(plan, timeline_raw, presets_path, *, performer_id, audio_lead,
     """Reproduce a saved plan from its original face assets and shared soundtrack clock."""
     if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
         raise ValueError("Choose a supported SIFAC face plan.")
+    rows = plan.get("unmapped")
+    if isinstance(rows, list) and any(isinstance(row, dict) and isinstance(row.get("values"), dict)
+                                      and _OLD_FIELD_NAMES & row["values"].keys() for row in rows):
+        raise ValueError("The face plan uses the old op 17/21/22 field names (tearyStrength, eyeFacialId). "
+                         "Export it again.")
     if (plan.get("performerId") != performer_id or plan.get("audioLeadMs") != audio_lead
             or plan.get("durationSeconds") != duration or plan.get("timelineSha256") != sha256(timeline_raw).hexdigest()):
         raise ValueError("The face plan does not match the character timeline, performer, or soundtrack clock.")

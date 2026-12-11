@@ -14,12 +14,17 @@ DESCRIPTOR = struct.Struct("<4I")
 CELL = struct.Struct("<2I")
 EVENT = struct.Struct("<IIHHI")
 FACIAL = struct.Struct("<IBBHf")
+# Field names follow the eboot character listener (0x9c050) and match ModTools sifac_native_face:
+# - op 17 turns the fixed additive facial layer 1400 (the looping teary-eye clip) on and off. Its float is
+#   that layer's playback rate (0xb9cb0 -> 0x2c4e0), not a strength; every source op 17 holds 1.0.
+# - op 21 byte 1 and op 22's second word (event +0x14, low byte only) are gaze speed codes, not facial IDs:
+#   101 -> 1.0, 99 -> 0.08, anything else 0.34 per update (0x9c477 -> 0x29c80, 0x9c263 -> 0xb9c80 -> 0x29d10).
 FACE_COMMANDS = {
     10: ("preset", struct.Struct("<IBBBBf"),
          ("presetId", "controlId", "transitionIn", "transitionOut", "reserved", "playbackRate")),
-    17: ("tears", struct.Struct("<f"), ("tearyStrength",)),
-    21: ("gaze", struct.Struct("<BBBBI"), ("lookType", "eyeFacialId", "lookParamX", "lookParamY", "lookTarget")),
-    22: ("eyeStrength", struct.Struct("<II"), ("eyeControlValue", "eyeFacialId")),
+    17: ("tears", struct.Struct("<f"), ("playbackRate",)),
+    21: ("gaze", struct.Struct("<BBBBI"), ("lookType", "speed", "lookParamX", "lookParamY", "lookTarget")),
+    22: ("eyeStrength", struct.Struct("<II"), ("eyeControlValue", "speed")),
     49: ("eyeConfig", struct.Struct("<14f12s"), ()),
 }
 TERMINATOR = 0xFFFFFFFF

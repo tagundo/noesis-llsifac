@@ -32,7 +32,7 @@ class FaceSyncTests(unittest.TestCase):
             {"opcode": 10, "index": 0, "sourceFrame": 60, "sourceDuration": 8,
              "values": {"presetId": 2}},
             {"opcode": 17, "index": 1, "sourceFrame": 70, "sourceDuration": 5,
-             "values": {"tearyStrength": .4}},
+             "values": {"playbackRate": .4}},
             {"opcode": 22, "index": 2, "sourceFrame": 80, "sourceDuration": 4,
              "values": {"eyeControlValue": 25}},
             {"opcode": 21, "index": 3, "sourceFrame": 100, "sourceDuration": 15, "values": {}},
@@ -119,6 +119,20 @@ class FaceSyncTests(unittest.TestCase):
             edited = {**plan, "gaze": [{**plan["gaze"][0], "target": 34}]}
             with self.assertRaisesRegex(ValueError, "differs from the verified cues"):
                 sync.verify_inputs(edited, source, Path("presets.bin"), **options)
+
+    def test_saved_plan_with_old_command_field_names_asks_for_a_new_export(self):
+        self.eyes.gaze_cues.return_value = ([], {"boundCommands": 0})
+        self.face.read_presets.return_value = {}
+        old = ({"opcode": 17, "values": {"tearyStrength": 1.}}, {"opcode": 21, "values": {"eyeFacialId": 100}},
+               {"opcode": 22, "values": {"eyeControlValue": 40, "eyeFacialId": 101}})
+        with (patch.object(sync, "read_performer_timeline", return_value={"events": []}),
+              patch.object(sync, "load_presets", return_value=b"presets")):
+            options = {"performer_id": 7, "audio_lead": 1000, "duration": 5.}
+            plan = sync.make_plan(b"timeline", b"presets", **options)
+            for row in old:
+                with self.subTest(opcode=row["opcode"]), self.assertRaisesRegex(ValueError, "old op 17/21/22 field"):
+                    sync.verify_inputs({**plan, "unmapped": [{"index": 0, "sourceFrame": 0, **row}]}, b"timeline",
+                                       Path("presets.bin"), **options)
 
 
 if __name__ == "__main__":

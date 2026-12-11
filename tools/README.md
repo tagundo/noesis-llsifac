@@ -169,6 +169,11 @@ python3 sifac_extract.py IN OUT --dry-run
 트랙의 시작·종료 참조를 포함한 전체 결과를 표준 출력으로 받습니다.
 캐릭터 type 10의 `weight_percent`는 원본 +4 바이트를 표시하는 기존 필드명입니다.
 이 바이트의 동작은 원본 페이로드와 함께 해석해야 합니다.
+캐릭터 type 17·21·22의 `face_command` 값은 eboot가 읽는 이름을 씁니다.
+type 17의 `playbackRate`는 고정 표정 레이어 1400(눈물 루프)을 켜고 끌 때의
+재생 속도입니다. type 21의 1번 바이트와 type 22의 두 번째 워드(하위 바이트)인
+`speed`는 시선 속도 코드로, 101은 1.0, 99는 0.08, 그 밖의 값은 0.34를
+갱신마다 적용합니다. 이전 이름 `tearyStrength`, `eyeFacialId`는 출력하지 않습니다.
 
 ```bash
 python3 btl_parse.py ./scene_chara_0540_00.btlb --limit 10
