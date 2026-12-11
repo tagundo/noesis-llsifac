@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 import struct
 
+from sifac_performer_lanes import performer_lanes
+
 HEADER = struct.Struct("<4s5I")
 DESCRIPTOR = struct.Struct("<4I")
 CELL = struct.Struct("<2I")
@@ -172,10 +174,9 @@ def parse_btlb(data, kind="auto"):
 
 def read_performer_timeline(data, *, performer_id):
     """Read one source performer in native binding order, with authored frame numbers."""
-    if type(performer_id) is not int or not 1 <= performer_id <= 99:
-        raise ValueError("Choose a valid SIFAC performer ID.")
+    track_id, _ = performer_lanes(performer_id)
     report = parse_btlb(data, "chara")
-    tracks = [track for track in report["tracks"] if track["track_index"] == performer_id]
+    tracks = [track for track in report["tracks"] if track["track_index"] == track_id]
     if len(tracks) != 1:
         raise ValueError("The SIFAC facial timeline needs one track for the selected performer.")
     events = {row["offset"]: (index, row) for index, row in enumerate(report["events"])}
@@ -192,7 +193,7 @@ def read_performer_timeline(data, *, performer_id):
         if "face_command" in event:
             row["values"] = event["face_command"]["values"]
         selected.append(row)
-    return {"kind": 1, "id": performer_id, "events": selected}
+    return {"kind": 1, "id": track_id, "events": selected}
 
 
 def main(argv=None):

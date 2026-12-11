@@ -10,6 +10,7 @@ import re
 import sys
 
 from sifac_lip_calibration import apply_weight, fit_profile, reference_weight_is_stable, validate_profile
+from sifac_performer_lanes import performer_lanes
 
 
 PLAN_SCHEMA = "sifac-lip-plan/1"
@@ -73,8 +74,9 @@ def _reference_weights(document, lyrics_raw, performer_id, lyric_lane):
     if (not isinstance(song, str) or not re.fullmatch(r"[0-9]{4}", song)
             or not isinstance(slots, dict) or key not in slots or not isinstance(document.get("pairs"), list)):
         raise ValueError("Choose a stock comparison with the same SIFAC song and performer.")
-    lanes = document.get("lyrics_lanes", {key: performer_id + 1})
-    resolved_lane = performer_id + 1 if lyric_lane is None else lyric_lane
+    _, default_lane = performer_lanes(performer_id)
+    lanes = document.get("lyrics_lanes", {key: default_lane})
+    resolved_lane = default_lane if lyric_lane is None else lyric_lane
     if not isinstance(lanes, dict) or lanes.get(key) != resolved_lane:
         raise ValueError("The selected lyrics lane differs from the one used for stock comparison.")
     weights = {}

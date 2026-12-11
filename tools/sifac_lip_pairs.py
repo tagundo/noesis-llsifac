@@ -10,6 +10,8 @@ import re
 from struct import Struct
 from typing import NamedTuple
 
+from sifac_performer_lanes import performer_lanes
+
 
 FPS = 60
 _SEARCH = 270
@@ -313,7 +315,8 @@ def compare_stock(lyrics_raw: bytes, timeline_raw: bytes, member_slots: dict[int
                     for member, slot in member_slots.items()) and len(set(member_slots.values())) == len(member_slots)
             and (offset_frames is None or type(offset_frames) is int)):
         raise ValueError("Provide a four-digit SIFAC song ID, a unique member-to-slot mapping, and an optional integer offset.")
-    member_lanes = {member: member + 1 for member in member_slots} if lyrics_lanes is None else lyrics_lanes
+    own_lanes = {member: performer_lanes(member)[1] for member in member_slots}
+    member_lanes = own_lanes if lyrics_lanes is None else lyrics_lanes
     if (not isinstance(member_lanes, dict) or member_lanes.keys() != member_slots.keys()
             or any(type(lane) is not int or not 2 <= lane <= 100 for lane in member_lanes.values())
             or len(set(member_lanes.values())) != len(member_lanes)):
