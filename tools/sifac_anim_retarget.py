@@ -782,6 +782,20 @@ def _stage_position_curves(tbl, full_path, hip_positions):
     return [(full_path("Move"), move), (full_path("Hips_Position"), pelvis)]
 
 
+DROPPED_TRACKS_SCHEMA = "sifac-dropped-tracks/1"
+
+
+def dropped_tracks_document(source, motion, source_rest):
+    """The --drop-unbound-tracks report: the authored tracks of the take whose bone the source bind lacks, which the
+    retarget skipped (MotionSource.dropped), with their key counts. An empty "dropped" list: every track bound."""
+    return {"schema": DROPPED_TRACKS_SCHEMA, "motion": Path(motion).name,
+            "sourceRest": Path(source_rest).name if source_rest else None, "take": source.take,
+            "activeTracks": source.active_tracks, "boundTracks": source.active_tracks - len(source.dropped),
+            "dropped": [{"bone": item.bone, "track": item.track,
+                         "keys": dict(zip(("translation", "rotation", "scale"), item.keys))}
+                        for item in source.dropped]}
+
+
 def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   prefab=None, skeleton_json=None,
                   frame_start=None, frame_end=None, step=1,
@@ -790,7 +804,9 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
                   song_length=None, verbose=True, source_rest=None, take=None,
                   bundle_template=None, bundle_target=None, *, trim_mode="front",
                   audio_samples=None, audio_rate=None, preserve_shoulder_bind=True,
-                  source_stage_placement=False, legacy_hips_position_travel=False):
+                  source_stage_placement=False, legacy_hips_position_travel=False, dropped_tracks_report=None):
+    """dropped_tracks_report: a JSON path. When given, authored tracks whose bone the source bind lacks are skipped
+    instead of refused (BMARC input), and dropped_tracks_document is written there once the outputs are written."""
     formats = _output_formats(formats, bundle_template, bundle_target)
     use_audio_clock = audio_samples is not None or audio_rate is not None
     if source_stage_placement and not root_motion:
@@ -829,7 +845,11 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
         return "%s/%s" % (member, rp) if member else rp
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    source = read_motion(sifac_fbx, source_rest, take)
+    source = read_motion(sifac_fbx, source_rest, take, drop_unbound_tracks=dropped_tracks_report is not None)
+    dropped = dropped_tracks_document(source, sifac_fbx, source_rest) if dropped_tracks_report is not None else None
+    if verbose and dropped and dropped["dropped"]:
+        print("[drop] %d authored track(s) without a bone in the source bind, not retargeted: %s"
+              % (len(dropped["dropped"]), ", ".join(item["bone"] for item in dropped["dropped"])))
     fps = source.fps
     f0, f1 = source.start, source.stop
     f0 = int(math.ceil(f0)) if frame_start is None else int(frame_start)
@@ -1054,6 +1074,10 @@ def retarget_file(sifac_fbx, out_anim, member, clip_name=None,
             export_ob = ob
         written += _export_formats(export_ob, out_base, dcc, verbose=verbose)
 
+    if dropped is not None:
+        Path(dropped_tracks_report).write_text(json.dumps(dropped, indent=1) + "\n", encoding="utf-8")
+        if verbose:
+            print("[ok] %s  (dropped-track report)" % dropped_tracks_report)
     return written if len(written) != 1 else written[0]
 
 
@@ -1171,6 +1195,11 @@ def main():
                          "your model. Without this the bare rebuilt skeleton is "
                          "exported and its bone-local rotations will twist a rig "
                          "with different bone axes. (.anim ignores this.)")
+    ap.add_argument("--drop-unbound-tracks", metavar="REPORT", dest="dropped_tracks_report",
+                    help="one BMARC motion: skip authored tracks whose bone the source bind (--source-rest) lacks "
+                         "instead of refusing the take, and write their names and key counts to the JSON file "
+                         "REPORT (written with the outputs; an empty list when every track binds). The cast check "
+                         "and the bind's articulation check still refuse.")
     ap.add_argument("--song-length", type=float, default=None, metavar="SEC",
                     help="target SIFAS song length in seconds. Longer clips are "
                          "trimmed to the nearest source frame; 0 disables trimming.")
@@ -1189,6 +1218,8 @@ def main():
         if args.end is not None or args.song_length is not None:
             ap.error("Use the exact audio clock or manual motion trimming.")
     formats = [f.strip().lower() for f in args.format.split(",") if f.strip()]
+    if args.dropped_tracks_report is not None and (args.batch or not args.sifac):
+        ap.error("--drop-unbound-tracks takes one motion (--sifac), not a --batch.")
     if args.models_dir or args.profiles or args.plan_only or args.song_clocks:
         if not args.batch or not args.models_dir or args.source_rest or args.sifac:
             ap.error("Strict BMARC planning needs --batch and --models-dir without --source-rest or --sifac.")
@@ -1265,7 +1296,8 @@ def main():
                   audio_samples=args.audio_samples, audio_rate=args.audio_rate,
                   preserve_shoulder_bind=not args.source_world_shoulders,
                   source_stage_placement=args.source_stage_placement,
-                  legacy_hips_position_travel=args.legacy_hips_position_travel)
+                  legacy_hips_position_travel=args.legacy_hips_position_travel,
+                  dropped_tracks_report=args.dropped_tracks_report)
     return 0
 
 

@@ -20,6 +20,14 @@ _Y_UP_TO_BLENDER = Matrix.Rotation(pi / 2, 3, "X")
 
 
 @dataclass(frozen=True)
+class DroppedTrack:
+    """An authored track whose bone the source bind lacks, skipped by --drop-unbound-tracks."""
+    bone: str  # canonical name
+    track: str  # authored name
+    keys: tuple  # (translation, rotation, scale) key counts
+
+
+@dataclass(frozen=True)
 class MotionSource:
     bind: dict
     pose_at: Callable
@@ -27,6 +35,9 @@ class MotionSource:
     stop: float
     fps: float
     to_unity: Matrix
+    take: str = ""
+    active_tracks: int = 0
+    dropped: tuple = ()  # DroppedTrack rows, in bone-name order
 
 
 def _read_archive(path):
@@ -40,7 +51,7 @@ def _ordered_keys(keys):
     return sorted(dict(keys).items())
 
 
-def _read_bmarc(path, rest_path, take):
+def _read_bmarc(path, rest_path, take, drop_unbound_tracks=False):
     motion = None if rest_path else _read_archive(path)
     model = _read_archive(rest_path).model if rest_path else motion.model
     if model is None or not model.bones:
@@ -81,10 +92,24 @@ def _read_bmarc(path, rest_path, take):
     active_tracks = [track for track in clip.tracks if track.translation or track.rotation or track.scale]
     if not active_tracks:
         raise ValueError("The authored take has no active bone tracks.")
-    check_motion_binding(indices.keys(), {canonical_bone_name(track.bone_name) for track in active_tracks},
-                         take_name=clip.name, model_name=Path(rest_path).stem if rest_path else "")
+    authored = {canonical_bone_name(track.bone_name) for track in active_tracks}
+    unbound = set(check_motion_binding(indices.keys(), authored, take_name=clip.name,
+                                       model_name=Path(rest_path).stem if rest_path else "",
+                                       drop_unbound=drop_unbound_tracks))
+    if unbound >= authored:
+        raise ValueError("No authored track of the take binds to the source model.")
+    # A dropped track names a bone the source bind does not have. The pose below is evaluated over the bind's own
+    # hierarchy only (order, parents and local come from the rest model), so a dropped bone cannot be an ancestor of a
+    # bound bone: no bound bone's world matrix reads a dropped track, and skipping it leaves every bound pose as is.
+    dropped = {}
     for track in active_tracks:
         name = canonical_bone_name(track.bone_name)
+        if name in unbound:
+            if name in dropped:
+                raise ValueError(f"The source take repeats bone {name}.")
+            dropped[name] = DroppedTrack(name, track.bone_name,
+                                         (len(track.translation), len(track.rotation), len(track.scale)))
+            continue
         joint = indices[name]
         if joint in tracks:
             raise ValueError(f"The source take repeats bone {name}.")
@@ -108,7 +133,8 @@ def _read_bmarc(path, rest_path, take):
             world[joint] = world[parent] @ matrix if parent >= 0 else matrix
         return {name: world[joint] for name, joint in indices.items()}
 
-    return MotionSource(bind, pose_at, 0, clip.end_frame, clip.fps, _TO_UNITY)
+    return MotionSource(bind, pose_at, 0, clip.end_frame, clip.fps, _TO_UNITY, take=clip.name,
+                        active_tracks=len(active_tracks), dropped=tuple(dropped[name] for name in sorted(dropped)))
 
 
 def _load_fbx(path, *, animated):
@@ -154,12 +180,16 @@ def _read_fbx(path, rest_path):
     return MotionSource(bind, pose_at, start, stop, fps, to_unity)
 
 
-def read_motion(path, rest_path=None, take=None):
+def read_motion(path, rest_path=None, take=None, drop_unbound_tracks=False):
+    """The authored motion of a BMARC or FBX source. drop_unbound_tracks (BMARC only) skips authored tracks whose bone
+    the source bind lacks instead of refusing them; MotionSource.dropped lists them."""
     suffix = Path(path).suffix.lower()
     if suffix not in SUFFIXES or (rest_path and Path(rest_path).suffix.lower() != suffix):
         raise ValueError("Use a source motion and source bind in the same format (.bmarc or .fbx).")
     if suffix == ".bmarc":
-        return _read_bmarc(path, rest_path, take)
+        return _read_bmarc(path, rest_path, take, drop_unbound_tracks)
     if take is not None:
         raise ValueError("--take selects a skeletal animation in a BMARC input.")
+    if drop_unbound_tracks:
+        raise ValueError("--drop-unbound-tracks applies to BMARC input (the FBX route binds by the FBX rig).")
     return _read_fbx(path, rest_path)

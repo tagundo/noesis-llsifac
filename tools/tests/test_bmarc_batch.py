@@ -146,6 +146,55 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("duplicate bone names", json.loads(output)["jobs"][0]["reason"])
 
+    def test_drop_unbound_returns_the_unbound_tracks_and_keeps_the_cast_and_bind_refusals(self):
+        bones = {"Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot"}
+        tracks = {"Head", "sensu_mode_root", "armL_04"}
+        take = "mot_08_hanayo_0170_KSO"
+        with self.assertRaisesRegex(ValueError, "does not contain authored tracks: armL_04, sensu_mode_root"):
+            batch.check_motion_binding(bones, tracks, take_name=take, model_name="mod_08_hanayo")
+        self.assertEqual(batch.check_motion_binding(bones, tracks, take_name=take, model_name="mod_08_hanayo",
+                                                    drop_unbound=True), ["armL_04", "sensu_mode_root"])
+        self.assertEqual(batch.check_motion_binding(bones, {"Head"}, take_name=take, model_name="mod_08_hanayo",
+                                                    drop_unbound=True), [])
+        with self.assertRaisesRegex(ValueError, "same SIFAC cast"):
+            batch.check_motion_binding(bones, tracks, take_name=take, model_name="mod_02_eli", drop_unbound=True)
+        with self.assertRaisesRegex(ValueError, "incomplete performer bind"):
+            batch.check_motion_binding(bones - {"RightFoot"}, tracks, take_name=take, model_name="mod_08_hanayo",
+                                       drop_unbound=True)
+
+    def test_drop_unbound_tracks_option_takes_one_motion_and_names_its_report(self):
+        rest = self.file(self.models / "mod_08_hanayo.bmarc")
+        motion = self.file(self.motion / "mot_08_hanayo_0170_KSO.bmarc")
+        report = self.root / "dropped.json"
+        single = ["--sifac", str(motion), "--source-rest", str(rest), "--out", str(self.root / "body.anim")]
+        for extra, expected in (([], None), (["--drop-unbound-tracks", str(report)], str(report))):
+            with self.subTest(extra=extra), patch.object(retarget, "retarget_file") as called, \
+                    patch.object(retarget, "_argv", return_value=single + extra):
+                self.assertEqual(retarget.main(), 0)
+                self.assertEqual(called.call_args.kwargs["dropped_tracks_report"], expected)
+        batch_args = ["--batch", str(self.motion), "--outdir", str(self.output), "--drop-unbound-tracks", str(report)]
+        with patch.object(retarget, "retarget_file") as called, patch.object(retarget, "_argv", return_value=batch_args), \
+                redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit):
+            retarget.main()
+        called.assert_not_called()
+        self.assertIn("takes one motion", err.getvalue())
+
+    def test_dropped_track_report_lists_each_skipped_track_with_its_key_counts(self):
+        source = SimpleNamespace(take="mot_08_hanayo_0170_KSO", active_tracks=83, dropped=(
+            SimpleNamespace(bone="armL_04", track="armL_04", keys=(26, 1889, 2)),
+            SimpleNamespace(bone="sensu_mode_root", track="sensu_mode_root", keys=(1, 1, 1))))
+        document = retarget.dropped_tracks_document(source, self.motion / "mot_08_hanayo_0170_kso.bmarc",
+                                                    str(self.models / "mod_08_hanayo.bmarc"))
+        self.assertEqual(document, {
+            "schema": "sifac-dropped-tracks/1", "motion": "mot_08_hanayo_0170_kso.bmarc",
+            "sourceRest": "mod_08_hanayo.bmarc", "take": "mot_08_hanayo_0170_KSO", "activeTracks": 83,
+            "boundTracks": 81, "dropped": [
+                {"bone": "armL_04", "track": "armL_04", "keys": {"translation": 26, "rotation": 1889, "scale": 2}},
+                {"bone": "sensu_mode_root", "track": "sensu_mode_root",
+                 "keys": {"translation": 1, "rotation": 1, "scale": 1}}]})
+        self.assertEqual(retarget.dropped_tracks_document(SimpleNamespace(take="t", active_tracks=5, dropped=()),
+                                                          "mot_01_honoka_0150_X.bmarc", None)["dropped"], [])
+
     def test_authored_eli_spelling_binds_to_the_original_bone(self):
         bones = batch._rig_names(["Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot",
                                   "Eli_model_mof_root", "Rin_mode_mof_root"])

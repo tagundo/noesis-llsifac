@@ -100,16 +100,22 @@ def _rig_names(names):
     return unique
 
 
-def check_motion_binding(bones, tracks, *, take_name, model_name):
-    """Check canonical bone and track names against the original performer bind."""
+def check_motion_binding(bones, tracks, *, take_name, model_name, drop_unbound=False):
+    """Check canonical bone and track names against the original performer bind.
+
+    Refuses a take and model of different casts and a model without the articulation bones, always. An authored track
+    whose bone the bind lacks is refused too, unless drop_unbound (the retarget's --drop-unbound-tracks): then the
+    sorted names of those tracks are returned for the caller to skip and report. Returns [] when every track binds."""
     performer = _key(_MOTION, take_name)
     model_cast = _key(_MODEL, model_name)
     if performer and model_cast and performer != model_cast:
         raise ValueError("The authored take and original model do not identify the same SIFAC cast.")
     if not _ARTICULATION <= bones:
         raise ValueError("The source model has an incomplete performer bind skeleton.")
-    if missing := tracks - bones:
-        raise ValueError("The source bind does not contain authored tracks: " + ", ".join(sorted(missing)))
+    missing = sorted(set(tracks) - set(bones))
+    if missing and not drop_unbound:
+        raise ValueError("The source bind does not contain authored tracks: " + ", ".join(missing))
+    return missing
 
 
 def _take(motion, archive, cast, chosen):
