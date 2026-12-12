@@ -25,6 +25,10 @@ _BONE_ALIASES = {
     "HeadNub": "Head_End",
     # The authored Umi take for 0340 omits the final 'l' in 'model'.
     "Umi_mode_mof_root": "Umi_model_mof_root",
+    # So do the authored Eli takes (0150, 0170 and every other mu's Eli take checked) against mod_02_eli's
+    # Eli_model_mof_root (a leaf under bml_axisNode; the takes hold it at the bind pose).
+    # Rin is not aliased: mod_05_rin and the Rin takes both write Rin_mode_mof_root.
+    "Eli_mode_mof_root": "Eli_model_mof_root",
 }
 
 

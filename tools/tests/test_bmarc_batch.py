@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import sifac_anim_retarget as retarget
 import sifac_bmarc_batch as batch
+from sifac_scene import canonical_bone_name
 
 
 def parse_fixture(raw, stem):
@@ -144,6 +145,18 @@ class BatchTests(unittest.TestCase):
         status, output, _ = self.run_cli("--plan-only")
         self.assertEqual(status, 1)
         self.assertIn("duplicate bone names", json.loads(output)["jobs"][0]["reason"])
+
+    def test_authored_eli_spelling_binds_to_the_original_bone(self):
+        bones = batch._rig_names(["Hips", "Spine", "Head", "LeftHand", "RightHand", "LeftFoot", "RightFoot",
+                                  "Eli_model_mof_root", "Rin_mode_mof_root"])
+        tracks = {canonical_bone_name(name) for name in ("Head", "Eli_mode_mof_root")}
+        self.assertEqual(tracks, {"Head", "Eli_model_mof_root"})
+        batch.check_motion_binding(bones, tracks, take_name="mot_02_eli_0170_KSO", model_name="mod_02_eli")
+        # Rin's model and takes agree on the 'mode' spelling, so it stays as authored.
+        self.assertEqual(canonical_bone_name("Rin_mode_mof_root"), "Rin_mode_mof_root")
+        # A rig holding both spellings would bind two names to one bone, so it stays refused.
+        with self.assertRaisesRegex(ValueError, "duplicate bone names"):
+            batch._rig_names(["Eli_model_mof_root", "Eli_mode_mof_root"])
 
     def test_plan_uses_cast_profiles_and_deduplicates_identical_originals(self):
         honoka = self.file(self.models / "a" / "mod_01_honoka.bmarc")
